@@ -1,0 +1,1150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#E8611A" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="cb CRM" />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="apple-touch-icon" href="icon-512.png" />
+  <title>chargebyte CRM</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; background: #1A1A1A; }
+    #root { height: 100%; }
+    button, input, textarea { font-family: inherit; }
+    ::-webkit-scrollbar { width: 0; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+const { useState, useRef, useEffect } = React;
+
+// =============================================================================
+// Neon Data API config
+// Fill these in once you've run schema.sql + seed.sql in Neon and enabled the
+// Data API for your branch. See SETUP.md for step-by-step.
+//   - NEON_API_URL: the PostgREST base URL Neon shows you
+//                   (e.g. "https://app-foo-bar-12345.dpl.myneon.app")
+//   - NEON_API_TOKEN: a JWT signed with your Neon JWT secret, OR leave empty
+//                     to run in "local-only" mode (no DB sync, current
+//                     hardcoded data is used).
+// Token is sent as Authorization: Bearer ... — anyone with this token can
+// read/write the DB, so don't share the HTML publicly.
+// =============================================================================
+const NEON_API_URL   = "";   // e.g. "https://app-foo-bar-12345.dpl.myneon.app"
+const NEON_API_TOKEN = "";   // bearer JWT for the `authenticated` role
+const NEON_ENABLED   = NEON_API_URL.length > 0;
+
+const api = (() => {
+  const headers = () => ({
+    "Content-Type": "application/json",
+    "Accept": "application/json",
+    "Prefer": "return=representation",
+    ...(NEON_API_TOKEN ? { "Authorization": "Bearer " + NEON_API_TOKEN } : {}),
+  });
+  const url = (p) => NEON_API_URL.replace(/\/$/, "") + p;
+  const j = async (r) => {
+    if (!r.ok) throw new Error(r.status + " " + (await r.text()));
+    return r.status === 204 ? null : r.json();
+  };
+  return {
+    enabled: NEON_ENABLED,
+    // Bulk loaders
+    listUsers:    () => fetch(url("/users?order=sort_order"),         { headers: headers() }).then(j),
+    listContacts: () => fetch(url("/contacts?order=sort_order"),      { headers: headers() }).then(j),
+    listAgenda:   () => fetch(url("/agenda_slots?order=sort_order"),  { headers: headers() }).then(j),
+    listIntel:    () => fetch(url("/intel?order=company,sort_order"), { headers: headers() }).then(j),
+    // Contact mutations
+    upsertContact: (c) => fetch(url("/contacts?on_conflict=id"), {
+      method: "POST",
+      headers: { ...headers(), "Prefer": "resolution=merge-duplicates,return=representation" },
+      body: JSON.stringify(c),
+    }).then(j),
+    deleteContact: (id) => fetch(url("/contacts?id=eq." + encodeURIComponent(id)), {
+      method: "DELETE", headers: headers(),
+    }).then(j),
+    // Agenda mutations
+    upsertAgendaSlot: (s) => fetch(url("/agenda_slots?on_conflict=id"), {
+      method: "POST",
+      headers: { ...headers(), "Prefer": "resolution=merge-duplicates,return=representation" },
+      body: JSON.stringify(s),
+    }).then(j),
+    deleteAgendaSlot: (id) => fetch(url("/agenda_slots?id=eq." + encodeURIComponent(id)), {
+      method: "DELETE", headers: headers(),
+    }).then(j),
+  };
+})();
+
+// Convert a contact row from API <-> the in-app shape used by INIT_CONTACTS.
+const dbToContact = (r) => ({
+  id: r.id, company: r.company, type: r.type,
+  segment: r.segments || [],
+  industry: r.industry || "", website: r.website || "", booth: r.booth || "",
+  visitedOurBooth: !!r.visited_our_booth,
+  meetingComplete: !!r.meeting_complete,
+  lastDiscussed: r.last_discussed || "",
+  assignedTo: r.assigned_to || [],
+  people: r.people || [],
+  notes: r.notes || [],
+  currentNote: r.current_note || { contactIds: [], discussed: "", actions: "" },
+});
+const contactToDb = (c, sortOrder) => ({
+  id: c.id, company: c.company, type: c.type,
+  segments: c.segment || [],
+  industry: c.industry || "", website: c.website || "", booth: c.booth || "",
+  visited_our_booth: !!c.visitedOurBooth,
+  meeting_complete: !!c.meetingComplete,
+  last_discussed: c.lastDiscussed || "",
+  assigned_to: c.assignedTo || [],
+  people: c.people || [],
+  notes: c.notes || [],
+  current_note: c.currentNote || { contactIds: [], discussed: "", actions: "" },
+  sort_order: sortOrder,
+});
+
+const CB_ORANGE = "#E8611A";
+const CB_ORANGE_LIGHT = "#F4924D";
+const CB_DARK = "#1A1A1A";
+const CB_DARK2 = "#242424";
+const CB_DARK3 = "#2E2E2E";
+const CB_BORDER = "rgba(255,255,255,0.08)";
+const CB_BORDER2 = "rgba(255,255,255,0.14)";
+const CB_TEXT = "#F0F0F0";
+const CB_TEXT2 = "#A0A0A0";
+const CB_TEXT3 = "#555";
+const MY_BOOTH = "3570";
+const CB_GREEN = "#1D9E75";
+const CB_PURPLE = "#9B7FE8";
+const EV_GREEN = "#4DDD7A";
+
+const TEAM = [
+  { id:"u1", name:"Mark Jensen",        initials:"MJ", color:"#1D9E75" },
+  { id:"u2", name:"Thomas Wagner",      initials:"TW", color:"#378ADD" },
+  { id:"u3", name:"Martin Kranzfelder", initials:"MK", color:"#7F77DD" },
+];
+
+const SEGMENT_STYLES = {
+  EV:   { bg:"rgba(80,220,110,0.12)", text:EV_GREEN,        border:"rgba(80,220,110,0.35)" },
+  EVSE: { bg:"rgba(232,97,26,0.15)",  text:CB_ORANGE_LIGHT, border:"rgba(232,97,26,0.4)"  },
+};
+const TAG_STYLES = {
+  customer: { bg:"rgba(232,97,26,0.15)",   text:CB_ORANGE_LIGHT,         border:"rgba(232,97,26,0.3)"     },
+  prospect: { bg:"rgba(255,255,255,0.06)", text:"rgba(255,255,255,0.45)", border:"rgba(255,255,255,0.12)" },
+};
+
+const slotKey = (dayIdx, slot) => dayIdx + "::" + slot.time + "::" + slot.company;
+
+const AGENDA_DAYS = [
+  { date:"Monday, May 4", label:"Day 1", slots:[
+    { time:"16:30", type:"social",  company:"Expo Hall Grand Opening — Welcome Reception" },
+    { time:"18:00", type:"social",  company:"Drinks — InCharge & P3" },
+    { time:"18:15", type:"social",  company:"ACT Expo Fleet Awards — Expo Hall Theater North" },
+    { time:"18:30", type:"event",   company:"Expo Hall Grand Opening closes" },
+    { time:"19:00", type:"meeting", company:"Dinner — InCharge & Infy - Carversteak, Las Vegas" },
+  ]},
+  { date:"Tuesday, May 5", label:"Day 2", slots:[
+    { time:"07:45", type:"social",  company:"Breakfast Session: Work Truck Fleet Sector" },
+    { time:"10:00", type:"event",   company:"Expo Hall opens" },
+    { time:"12:00", type:"social",  company:"Annual Utility Innovation Roundtable (Invitation Only)" },
+    { time:"12:30", type:"meeting", company:"Harbinger Motors", booth:"3333" },
+    { time:"13:30", type:"meeting", company:"Range Energy",     booth:"1253" },
+    { time:"14:30", type:"meeting", company:"Sensata",          booth:""    },
+    { time:"16:00", type:"social",  company:"Range Energy Happy Hour - 4-6pm" },
+    { time:"17:00", type:"event",   company:"Expo Hall closes" },
+    { time:"17:00", type:"social",  company:"Harbinger Motors Happy Hour - 5-7pm" },
+  ]},
+  { date:"Wednesday, May 6", label:"Day 3", slots:[
+    { time:"10:00", type:"event",   company:"Expo Hall opens — final day" },
+    { time:"10:45", type:"meeting", company:"Arcticar",  booth:"1401" },
+    { time:"11:00", type:"meeting", company:"Amphenol",  booth:"2424" },
+    { time:"16:00", type:"event",   company:"Begin booth breakdown" },
+    { time:"17:00", type:"event",   company:"Expo Hall closes" },
+  ]},
+];
+
+const INIT_AGENDA_ASSIGN = {
+  "0::16:30::Expo Hall Grand Opening — Welcome Reception": ["u1","u2","u3"],
+  "0::18:00::Drinks — InCharge & P3": ["u1","u2","u3"],
+  "0::19:00::Dinner — InCharge & Infy - Carversteak, Las Vegas": ["u1","u2","u3"],
+  "1::12:00::Annual Utility Innovation Roundtable (Invitation Only)": ["u3"],
+  "1::16:00::Range Energy Happy Hour - 4-6pm": ["u1","u2","u3"],
+  "1::17:00::Harbinger Motors Happy Hour - 5-7pm": ["u1","u2","u3"],
+};
+
+const INTEL = {
+  "Arcticar": [
+    { point:"Founded by Jim Castelaz (ex-Motiv Power Systems CTO) to decarbonize cold-chain logistics with advanced electric refrigerated truck systems.", url:"https://etech49.com/episode-110-jim-castelaz-arcticar/" },
+    { point:"In early-stage development; seeking to continue CCL/CMS implementation previously explored with Motiv Power Systems.", url:"https://www.linkedin.com/in/jcastelaz/" },
+    { point:"Focuses on electrifying refrigerated trucking, requiring tight BMS and thermal management integration for both drive and TRU systems.", url:"https://etech49.com/episode-110-jim-castelaz-arcticar/" },
+  ],
+  "Harbinger Motors": [
+    { point:"Unveiled an 800V plug-in hybrid medium-duty truck at ACT Expo 2025, achieving 80% charge in ~1 hour via CCS DC fast charging.", url:"https://harbingermotors.com/charging/" },
+    { point:"Delivered 53 electric trucks to FedEx in 2025; maintained price parity with diesel despite IRA credit expiration.", url:"https://chargedevs.com/features/harbingers-plan-to-conquer-an-underserved-segment-of-the-electric-truck-market/" },
+    { point:"All vehicles support CCS1 DC fast charging and Level 2, hardware-agnostic across commercial charging providers.", url:"https://harbingermotors.com/charging/" },
+  ],
+  "Autocar Trucks": [
+    { point:"E-ACTT is a purpose-built electric terminal tractor using CCS for universal fleet charging compatibility.", url:"https://www.autocartruck.com/actt/eactt" },
+    { point:"Powertrain developed with Vorza featuring advanced BMS; operates 22+ hours on a single charge.", url:"https://www.autocartruck.com/actt/eactt" },
+  ],
+  "Blue Bird": [
+    { point:"Vision Electric uses CCS1 with DC fast charging (80 kW), ~3 hour full charge, with standard V2G capability.", url:"https://www.blue-bird.com/vision-electric-2/" },
+    { point:"June 2025: first commercial ISO 15118-20 V2G deployment with Heliox, Hubject, and Accelera.", url:"https://www.heliox-energy.com" },
+  ],
+  "Heliox": [
+    { point:"June 2025: led first-ever commercial ISO 15118-20 V2G deployment with Hubject, Accelera, and Blue Bird.", url:"https://www.heliox-energy.com" },
+    { point:"Dec 2025: launched 44 kW V2G DC charger — ISO 15118-20 and SAE J2847 compliant, Buy America Act eligible.", url:"https://chargedevs.com/newswire/siemenss-heliox-brand-launches-new-44-kw-v2g-capable-dc-charger/" },
+  ],
+  "International Motors": [
+    { point:"eMV supports CCS1 with ISO 15118-2 and DIN70121 — 125 kW DC, V2G as standard equipment.", url:"https://www.mctrux.com/wp-content/uploads/2025/03/EV-charging-FAQs.pdf" },
+    { point:"Charging FAQ explicitly lists DIN70121 and ISO 15118-2 — direct opening for chargebyte EVCC/SECC.", url:"https://www.mctrux.com/wp-content/uploads/2025/03/EV-charging-FAQs.pdf" },
+  ],
+  "Kenworth Truck Company": [
+    { point:"T680E and T880E at ACT Expo 2025 — CCS1 at 350 kW peak, 90% charge in ~2 hours.", url:"https://www.kenworth.com" },
+    { point:"PACCAR ePowertrain: 500 kWh max, 200+ mile range, modular battery strings.", url:"https://chargedevs.com/newswire/kenworth-launches-two-new-battery-electric-trucks/" },
+  ],
+  "Mack Trucks": [
+    { point:"MD Electric in full production 2024 (Class 6/7); customers include ABF Freight and Mission Linen.", url:"https://www.macktrucks.com" },
+    { point:"LR Electric deployed in Chicago's first electric refuse fleet (Republic Services) Aug 2025.", url:"https://www.macktrucks.com" },
+  ],
+  "New Eagle": [
+    { point:"Acquired Pi Innovo from Dana Feb 2026 — adds EVCC and ISO 26262 functional safety capabilities.", url:"https://chargedevs.com/newswire/middleground-acquires-pi-innovo-to-integrate-into-new-eagle-vehicle-control-platform/" },
+    { point:"M560 VCCU: functionally safe Vehicle Charge Control Unit — direct overlap with chargebyte CMS.", url:"https://openecu.com/products/" },
+  ],
+  "Orange EV": [
+    { point:"Sept 2025: Orange Juicer with OptiGrid — 180 kWh battery-integrated DCFC, 85% less grid input.", url:"https://orangeev.com/" },
+    { point:"1,000+ electric terminal trucks in 40+ US states; designed for 24+ hour yard operation.", url:"https://orangeev.com/" },
+  ],
+  "Phoenix Contact": [
+    { point:"CHARX EVC-100: stand-alone EVCC supporting DIN 70121, ISO 15118-2, and ISO 15118-20 — direct chargebyte overlap.", url:"https://www.phoenixcontact.com/en-us/products/vehicle-charging-controller-charx-evc-100-1722154" },
+    { point:"CHARX AC controllers: Plug and Charge (ISO 15118-2) in v1.9, AFIR-compliant for EU.", url:"https://www.phoenixcontact.com" },
+  ],
+  "Proterra": [
+    { point:"H2-23 pack (Onyx Strata): 176 Wh/kg, up to 2 MWh for Class 8 trucks — launched ACT Expo 2025.", url:"https://chargedevs.com/newswire/proterra-launches-rugged-battery-pack-for-heavy-duty-ev-applications/" },
+    { point:"Owned by Volvo (acquired Nov 2023, $210M); widely adopted across North American OEMs.", url:"https://en.wikipedia.org/wiki/Proterra_(bus_manufacturer)" },
+  ],
+  "Range Energy": [
+    { point:"eTrailer: L2 480VAC 3-phase and CCS1 DC fast charging (350 kW capable), 300 kWh onboard.", url:"https://www.range.energy/" },
+    { point:"May 2025: refrigerated trailer partnerships including Thermo King for eTRU integration.", url:"https://electrek.co/2025/05/02/range-energy-announces-two-partners-to-electrify-refrigerated-trailers/" },
+  ],
+  "Rivian": [
+    { point:"2026+ vehicles use NACS natively; transitioning Adventure Network to dual NACS/CCS from July 2025.", url:"https://www.rivian.com" },
+    { point:"Commercial Van: J1772 and CCS1 up to 100 kW; built for fleet depot charging.", url:"https://www.rivian.com" },
+  ],
+  "Capacity Trucks": [
+    { point:"Debuted zero-emission battery electric yard truck at ACT Expo 2024 for terminal/intermodal operations.", url:"https://revgroup.com/capacity-trucks-to-debut-zero-emissions-electric-terminal-truck-at-act-expo/" },
+    { point:"Built 40,000th yard truck in 2024; EV variant undergoing production deployment.", url:"https://www.fleetequipmentmag.com/capacity-trucks-electric-terminal/" },
+  ],
+  "ChargePoint": [
+    { point:"Partnered with Eaton (Aug 2025) for V2X-capable Express Grid chargers — 600 kW passenger, megawatt heavy-duty.", url:"https://www.chargepoint.com/about/news/chargepoint-and-eaton-launch-breakthrough-ultrafast-dc-v2g-chargers-and-power-infrastructure" },
+    { point:"Published ISO 15118 white paper; conducted PKI maturity assessment for ISO 15118 security standards (2024).", url:"https://www.chargepoint.com/files/15118whitepaper.pdf" },
+  ],
+  "Fractal EV": [
+    { point:"Manufactures 48A and 80A AC L2 EVSE chargers; integrated with Kitu Expedition CMS for fleet management.", url:"https://www.kitu.io/news/kitu-systems-announces-successful-integration-of-expedition-cms-with-fractalev-chargers" },
+  ],
+  "Hexagon Agility": [
+    { point:"Subsidiary Hexagon Purus develops hydrogen distribution and battery systems; expanded CNG/H2 orders in 2024.", url:"https://www.compositesworld.com/news/hexagon-purus-2024-results-indicate-h2-and-battery-systems-growth-uncertain-future-outlook" },
+  ],
+  "Hino Trucks": [
+    { point:"Launched Me/Le Series (M5e, L6e) electric medium-duty trucks with SEA Electric SEA-Drive system available 2024.", url:"https://www.sustainabletruckvan.com/hino-trucks-electric-2024/" },
+    { point:"Tern RC8 Class 8 electric truck with Hexagon Purus battery systems in production late 2024; deliveries Q1 2025.", url:"https://www.ttnews.com/articles/hino-hexagon-electric-truck" },
+    { point:"Introduced Hino InclusEV program: end-to-end EV enablement with consulting, charging infrastructure, financing and service.", url:"https://www.hino.com/about-us/press/1309/hino-trucks-expands-product-portfolio-to-include-electric-vehicles" },
+  ],
+  "Horizon Motors": [
+    { point:"Exhibited at ACT Expo 2025 with electric commercial vehicle announcements; specific charging/protocol partnerships unconfirmed.", url:"https://www.actexpo.com/vehicles/" },
+  ],
+  "Isuzu Commercial Trucking": [
+    { point:"NRR-EV Class 5 electric truck (235-mile range) began customer deliveries Q4 2024; four pack configs (60–180 kWh).", url:"https://chargedevs.com/newswire/isuzu-begins-customer-deliveries-of-its-nrr-ev-class-5-electric-truck/" },
+    { point:"Class 6–7 F-Series electric trucks planned for 2027 launch; nationwide NRR-EV availability expanding through 2025.", url:"https://www.ttnews.com/articles/isuzu-battery-electric" },
+  ],
+  "Optimal EV": [
+    { point:"S1LF low-floor shuttle bus with 113 kWh battery, 125+ mile range; Ford E450 chassis; DC fast charging capable.", url:"https://www.optimal-ev.com/press/optimal-electric-vehicles-introduces-first-low-floor-shuttle-bus" },
+    { point:"Partnered with Proterra Powered for production of all-electric low-floor cutaway shuttle bus in North America.", url:"https://www.optimal-ev.com/press/optimal-electric-vehicles-llc-partners-with-proterra-powered-tm-for-production-of-first-all-electric-low-floor-cutaway-shuttle-bus-in-north-america" },
+  ],
+  "Power Innovations": [
+    { point:"120 kW DC chargers accept wide input voltages (240V 1ph, 208V/240V 3ph) without derating; 250–920V DC output.", url:"https://powerinnovations.com/ev-charging-solutions/" },
+    { point:"Modular power architecture handles module failures; accepts DC input from battery or hydrogen fuel cell sources.", url:"https://powerinnovations.com/ev-charging-solutions/" },
+  ],
+  "RIDE": [
+    { point:"Manufactures battery-electric transit and coach buses; BYD Link Transit buses operational since March 2024 with strong performance.", url:"https://ride.co/transit-buses/" },
+    { point:"RIDE buses built by SMART Workers Union at BYD Lancaster, CA facility; use LiFePO4 batteries with rigorous safety testing.", url:"https://ride.co/coach-buses/" },
+  ],
+  "Slate": [
+    { point:"Unveiled $25K affordable electric pickup with 52–84 kWh battery (150–240 mile range); aims year-end 2026 production.", url:"https://slate.auto/en" },
+    { point:"Took 100,000 reservations in three weeks of May 2025 launch; targets the most affordable US EV market segment.", url:"https://insideevs.com/reviews/786896/slate-ev-pickup-truck-everything-we-know/" },
+  ],
+  "Amphenol": [
+    { point:"Launched first UL 2252-certified NACS-to-CCS1 adapter (1000V, 380A capable; 500A future); shipping Q3 2025.", url:"https://evchargingstations.com/chargingnews/amphenol-introduces-first-ul-2252-safety-certified-nacs-to-ccs1-adapter/" },
+    { point:"Produces CCS2 connectors for public/commercial fast charging; supplies connectors, cables, sensors, antennas across EV segment.", url:"https://www.amphenol-cs.com/applications/automotive.html" },
+  ],
+  "ABB": [
+    { point:"Terra 360 modular charger simultaneously charges 4 vehicles with dynamic power distribution; up to 360 kW total output.", url:"https://new.abb.com/news/detail/8711/abb-leads-e-mobility-field-with-next-generation-high-voltage-vehicle-charger" },
+    { point:"Terra 54HV platform extends voltage range 150–920V for next-gen vehicles; 8,000+ Terra DC chargers installed globally.", url:"https://new.abb.com/ev-charging/terra-ac-wallbox" },
+    { point:"Terra DC Wallbox adds 100 miles in 10 minutes; Terra AC offers 7.4–19.2 kW models for fleet deployment.", url:"https://new.abb.com/ev-charging/terra-ac-wallbox" },
+  ],
+  "Alpitronic": [
+    { point:"HYC400 Series 2 (2026) supports 600A continuous (vs 500A prior); 22-inch touchscreen; Mercedes-Benz deploying Q3 2024+.", url:"https://www.electrive.com/2026/03/04/alpitronic-unveils-new-generation-of-the-hypercharger-hyc400/" },
+    { point:"HYC1000 megawatt charger with 1 MW peak output begins deliveries July 2025; challenges Tesla V4 Supercharger architecture.", url:"https://evchargingstations.com/chargingnews/alpitronics-new-hyc1000-megawatt-charger/" },
+  ],
+  "Daimler Truck North America": [
+    { point:"Freightliner eCascadia Class 8 has 6M real-world miles in 55+ US fleets; Level 4 autonomous version debuted ACT Expo 2024.", url:"https://northamerica.daimlertruck.com/news-stories/2024/daimler-truck-north-america-launches-first-electric-freightliner-ecascadia-in-motor-city-for-own-inbound-logistics-operation" },
+    { point:"eM2 Class 6/7 electric trucks: 180–250 mile range, Detroit ePowertrain with integrated electric axles; series production active.", url:"https://northamerica.daimlertruck.com/news-stories/2024/daimler-truck-north-americas-first-battery-electric-freightliner-em2-box-trucks-hit-the-road" },
+  ],
+  "Delta Electronics": [
+    { point:"UFC 500 charger (May 2024) delivers 500 kW DC for heavy-duty single vehicle, or 250 kW dual; 2-hour fill.", url:"https://www.prnewswire.com/news-releases/delta-launches-500kw-dc-ultra-fast-electric-vehicle-charger-ufc-500-for-public-and-heavy-duty-applications-302094876.html" },
+    { point:"MOU with EVgo (Oct 2024) co-develops next-gen architecture with 400 kW dual dispensers; MW-level solutions unveiled Apr 2025.", url:"https://www.evgo.com/press-release/evgo-and-delta-electronics-sign-mou-to-co-develop-next-generation-charging-architecture/" },
+  ],
+  "Eaton": [
+    { point:"ChargePoint Express Grid V2X charger (Aug 2025): 600 kW passenger / megawatt heavy-duty; 30% lower capex, 30% smaller footprint.", url:"https://www.eaton.com/us/en-us/company/news-insights/news-releases/2025/eaton-and-chargepoint-launch-breakthrough-ultrafast.html" },
+    { point:"Modular DC Grid: orders Q1 2026, deliveries H2 2026 in NA and Europe; turnkey charging plus power infrastructure.", url:"https://www.chargepoint.com/about/news/chargepoint-and-eaton-launch-breakthrough-ultrafast-dc-v2g-chargers-and-power-infrastructure" },
+  ],
+  "Grounded EVs": [
+    { point:"G3 electric RV (2025) on Chevy BrightDrop chassis: 270+ mile range, modular 20 kWh house battery, operates at 0°F ambient.", url:"https://evwire.com/p/grounded-unveils-the-g3-longest-range-electric-rv" },
+    { point:"Pricing $165K–$200K; available in G3 Form, Function, and Freedom trims with fixed/modular bedroom and kitchen configs.", url:"https://www.groundedevs.com/" },
+  ],
+  "Linde": [
+    { point:"E18–E20 counterbalance electric forklift (Modex 2026) with 4,000 lb capacity, integrated lithium-ion battery, 17+ ft reach.", url:"https://www.linde-mh.com/en/Products/E-Trucks/E20-E35/" },
+    { point:"myLinde fleet management telematics (2024) monitors safety, service schedules, utilization, energy performance via cloud dashboard.", url:"https://www.dcvelocity.com/material-handling/linde-material-handling-debuts-fleet-management-platform-counterbalanced-electric-forklift" },
+  ],
+  "Peterbilt Motors": [
+    { point:"Model 579EV next-gen (Apr 2025): 605 hp, up to 500 kWh battery, 200-mile range, 350 kW DC charging (80% in 90 min).", url:"https://www.peterbilt.com/news-and-events/press-releases/peterbilt-expands-electric-vehicle-lineup-with-next-generation-model-579ev-and-all-new-model-567ev" },
+    { point:"Model 520EV Class 8 refuse truck handles 1,100 bins/charge with regen braking; Meritor supplies 579/520EV powertrains.", url:"https://www.fleetequipmentmag.com/peterbilt-meritor-electric-powertrains-579ev-520ev/" },
+  ],
+  "Tesla": [
+    { point:"V4 Supercharger (1.0–1.2 MW per 8 stalls, 500 kW passenger capable) — first complete station opened Redwood City Sept 2025.", url:"https://www.teslaacessories.com/blogs/news/tesla-supercharger-strategy-in-2025-expansion-nacs-and-cross-brand-interoperability" },
+    { point:"Megacharger network for Tesla Semi: 1.2 MW charging (60% in 30 min); 64 new US locations coming 2025+.", url:"https://www.teslaaccessories.com/blogs/news/tesla-supercharger-strategy-in-2025-expansion-nacs-and-cross-brand-interoperability" },
+    { point:"Cybertruck V2G via Powershare Grid Support Program (TX live, CA upcoming); NACS adopted by all OEMs by 2025–2026 model years.", url:"https://www.teslaaccessories.com/blogs/news/tesla-supercharger-strategy-in-2025-expansion-nacs-and-cross-brand-interoperability" },
+  ],
+  "WattEV": [
+    { point:"Expanded fleet to 180+ heavy-duty electric trucks (May 2024); operates megawatt charging (MCS) at all depots nationwide.", url:"https://wattev.com/wattev-to-expand-fleet-of-heavy-duty-electric-trucks-to-more-than-180-thus-making-it-the-largest-electric-truck-fleet-operating-in-the-us/" },
+    { point:"Bakersfield depot (May 2024): 32 DCFC ports, 3x 1.2 MW MCS chargers, solar+battery storage; Salem OR site planned mid-2025.", url:"https://wattev.com/post/wattev-opens-world-s-largest-solar-powered-truck-charging-depot-boasting-megawatt-charging-fourth-station-to-open-in-one-year" },
+    { point:"Solid-state transformer for MCS deployment on service islands; MCS-capable Class 8 trucks expected volume production 2026.", url:"https://wattev.com/wattev-unveils-solid-state-transformer-to-accelerate-megawatt-hd-electric-truck-charging-deployment/" },
+  ],
+  "Workhorse": [
+    { point:"Completed merger with Motiv Electric Trucks (Dec 2025); combined company manufactures medium-duty BEV trucks and buses.", url:"https://ir.workhorse.com/news-events/press-releases/detail/322/workhorse-group-and-motiv-electric-trucks-complete-merger" },
+    { point:"Post-merger: 10 commercial relationships with largest US fleets; $50M new debt financing; HQ Wixom MI, production Union City IN.", url:"https://www.electrek.co/2025/12/13/motiv-workhorse-merge-to-take-on-the-ice-establishment/" },
+  ],
+  "Sensata": [
+    { point:"GTM400/GTM500 bidirectional contactors for 1500V DC, 400A/500A; glass-to-metal seals enable DCFC, ESS, heavy-duty charging.", url:"https://www.sensata.com/contact/newsroom/sensata-introduces-gtm400-and-gtm500-bidirectional-contactors" },
+    { point:"High-efficiency contactor (Jul 2025) enables 400V/800V battery reconfiguration for legacy and next-gen ultra-fast charging.", url:"https://www.sensata.com/contact/newsroom/sensata-introduces-gtm400-and-gtm500-bidirectional-contactors" },
+    { point:"n3-BMS ISO 26262 certified distributed system; HV distribution unit supports 1–3 MW charging with liquid-cooled busbars.", url:"https://chargedevs.com/newswire/sensata-develops-new-i-bms-battery-management-system-for-applications-up-to-60-volts/" },
+  ],
+  "Ampherr": [
+    { point:"Unveiled commercial vehicle battery lineup (Nov 2024): NMC/LFP/LTO at 400V/700V/800V; scalable to 1000 kWh in parallel.", url:"https://ampherr.com/en/news/ampherr-battery-technologies-unveils-versatile-new-battery-product-lineup" },
+    { point:"Achieved IATF (Nov 2024) and Lloyd certification; 100–130 kWh pack options for trucks, buses, construction, marine, rail.", url:"https://ampherr.com/" },
+  ],
+  "SparkCharge": [
+    { point:"Roadie V3 mobile DC fast charger (in-van): 20 kW Level 3 CCS DC fast charging for roadside and fleet use cases.", url:"https://www.sparkcharge.io/roadie-portable" },
+    { point:"Charging-as-a-Service (CaaS) with mobile battery, off-grid station, and fixed infrastructure options; raised $30M May 2025.", url:"https://www.sparkcharge.io/charging-as-a-service-caas" },
+    { point:"Partnered Pioneer Power Solutions (Aug 2024) to integrate e-Boost into the SparkCharge CaaS energy-as-a-service model.", url:"https://www.prnewswire.com/news-releases/sparkcharge-expands-mobile-ev-charging-fleet-service-nationwide-301773139.html" },
+  ],
+};
+
+const C = (id, company, type, segment, industry, website, booth, lastDiscussed, assignedTo, people) => ({
+  id, company, type, segment, industry, website, booth,
+  visitedOurBooth:false, meetingComplete:false,
+  lastDiscussed: lastDiscussed||"",
+  assignedTo: assignedTo||[],
+  people: people||[],
+  notes:[], currentNote:{contactIds:[],discussed:"",actions:""},
+});
+const P = (id, name, title, email) => ({id, name, title:title||"", email:email||"", phone:"", cardImage:null});
+
+const INIT_CONTACTS = [
+  C("c1",  "Arcticar",                   "prospect", ["EV"],   "",                                           "arcticar.com",        "1401", "Jim was previously CTO at Motiv Power Systems. He wants to continue using our CCL/CMS solution, but the company is still in very early stages.", ["u1","u3"], [P("p001","Jim Castelaz","Founder & CTO",""), P("p002","Rene Griemens","Co-Founder","rene@arcticar.com")]),
+  C("c2",  "Harbinger Motors",            "customer", ["EV"],   "Medium-Duty Electric Vehicle OEM",           "harbingermotors.com", "3333", "", [], [P("p002a","Richard","","")]),
+  C("c3",  "Autocar Trucks",              "prospect", ["EV"],   "Severe-Duty Commercial EV OEM",              "autocartruck.com",    "1143"),
+  C("c4",  "Blue Bird",                   "prospect", ["EV"],   "Electric School Bus OEM",                    "blue-bird.com",       "3671"),
+  C("c5",  "Capacity Trucks",             "prospect", ["EV"],   "Electric Terminal & Yard Truck OEM",         "capacitytrucks.com",  "3935", "Spoke at last ACT Expo — they confirmed using the Bosch full drivetrain system, including Bosch ISO 15118 implementation."),
+  C("c6",  "ChargePoint",                 "customer", ["EVSE"], "EV Charging Network & EVSE",                 "chargepoint.com",     "2501"),
+  C("c7",  "Fractal EV",                  "prospect", ["EVSE"], "L2 Fleet & Commercial EVSE Manufacturer",    "fractalev.com",       "2413"),
+  C("c8",  "Green Machines",              "prospect", ["EV"],   "Electric Street Sweeper OEM",                "greenmachines.com",   "1637"),
+  C("c9",  "Heliox",                      "customer", ["EVSE"], "DC Fast Charging Infrastructure",            "heliox-energy.com",   "3617"),
+  C("c10", "Hexagon Agility",              "prospect", ["EV"],   "CNG/RNG Fuel Systems for Commercial Vehicles","hexagonagility.com", "3553"),
+  C("c11", "Hino Trucks",                 "prospect", ["EV"],   "Medium-Duty Commercial Truck OEM",           "hino.com",            "3353"),
+  C("c12", "Horizon Motors",              "prospect", [],       "",                                           "",                    "1443"),
+  C("c13", "International Motors",        "customer", ["EV"],   "Commercial Truck & Bus OEM",                 "international.com",   "2452"),
+  C("c14", "Isuzu Commercial Trucking",   "customer", ["EV"],   "Medium-Duty Commercial Truck OEM",           "isuzutrucks.com",     "4153", "Only had contact with Isuzu on EVSE side for Charge SOM in Turkey. Contacts: Serdar Cil (serdar.cil@isuzu.com.tr) and Mustafa Aksoy (mustafa.aksoy@isuzu.com.tr).", [], [P("p014a","Serdar Cil","","serdar.cil@isuzu.com.tr"), P("p014b","Mustafa Aksoy","","mustafa.aksoy@isuzu.com.tr")]),
+  C("c15", "Kenworth Truck Company",      "prospect", ["EV"],   "Heavy & Medium-Duty Truck OEM",              "kenworth.com",        "3752", "Stephen Oi reached out for CCL right before the show.", [], [P("p015a","Stephen Oi","","")]),
+  C("c16", "Mack Trucks",                 "prospect", ["EV"],   "Heavy & Medium-Duty Truck OEM",              "macktrucks.com",      "3633"),
+  C("c17", "New Eagle",                   "prospect", ["EV"],   "Embedded Vehicle Control Systems",           "neweagle.net",        "3205"),
+  C("c18", "Optimal EV",                  "prospect", ["EV"],   "Electric Low-Floor Shuttle Bus OEM",         "optimal-ev.com",      "1100"),
+  C("c19", "Orange EV",                   "customer", ["EV"],   "Electric Terminal Truck OEM",                "orangeev.com",        "1411", "", [], [P("p019a","Kurt","CTO","")]),
+  C("c20", "Phoenix Contact",             "customer", ["EVSE"], "EV Charging Components & EVSE Technology",   "phoenixcontact.com",  "3426"),
+  C("c21", "Power Innovations",           "prospect", ["EVSE"], "DC Fast Charging & Power Conversion",        "powerinnovations.com","2200"),
+  C("c22", "Proterra",                    "prospect", ["EVSE"], "EV Battery Systems for Commercial Vehicles", "proterra.com",        "2731"),
+  C("c23", "Range Energy",                "customer", ["EV"],   "Electrified Trailer Technology",             "range.energy",        "1253", "", [], [P("p023a","Brandon Harris","","")]),
+  C("c24", "RIDE",                        "prospect", ["EV"],   "Electric Bus & Coach OEM",                   "ride.co",             "1653", "Talked with Enzo (Heliox connection) at last ACT. Connect for latest update.", [], [P("p024a","Enzo","","")]),
+  C("c25", "Rivian",                      "customer", ["EV"],   "Electric Vehicle & Commercial Van OEM",      "rivian.com",          "3823"),
+  C("c26", "Slate",                       "prospect", ["EV"],   "Electric Pickup Truck OEM",                  "slate.auto",          "3201"),
+  C("c27", "Amphenol",                    "prospect", ["EVSE"], "EV Charging Connectors & Components",        "amphenol.com",        "2424"),
+  C("c28", "ABB",                         "prospect", ["EVSE"], "EV Charging Infrastructure",                 "abb.com",             "3601"),
+  C("c29", "Alpitronic",                  "prospect", ["EVSE"], "DC Fast Charging Hardware",                  "alpitronic.it",       "2423"),
+  C("c31", "Daimler Truck North America", "customer", ["EVSE"], "Heavy-Duty Truck OEM",                       "daimlertruck.com",    "2753"),
+  C("c32", "Delta Electronics",           "prospect", ["EVSE"], "EV Charging Power Electronics",              "delta-americas.com",  "4211"),
+  C("c33", "Eaton",                       "customer", ["EVSE"], "EV Charging & Power Management",             "eaton.com",           "2500"),
+  C("c34", "Grounded EVs",                "prospect", ["EV"],   "",                                           "",                    "3005"),
+  C("c35", "Linde",                       "prospect", ["EV"],   "Electric Forklift & Material Handling",      "linde-mh.com",        "1801", "Talked with Daniel Schlegel, President at Kion North America for contacts.", [], [P("p035a","Daniel Schlegel","President, Kion North America","")]),
+  C("c36", "Peterbilt Motors",            "prospect", ["EV"],   "Heavy-Duty Truck OEM",                       "peterbilt.com",       "3953"),
+  C("c37", "Tesla",                       "prospect", ["EVSE"], "Electric Vehicle OEM",                       "tesla.com",           "1671", "Witti: In discussion with Tesla Engineering Germany for EVSE side about V2G Core. They probably do not know the German guys, but who knows."),
+  C("c38", "WattEV",                      "prospect", ["EVSE"], "Electric Fleet Operator",                    "wattev.com",          "4224", "Check if Victor is around."),
+  C("c39", "Workhorse",                   "prospect", ["EV"],   "Electric Commercial Vehicle OEM",            "workhorse.com",       "1601", "Bought Motiv. Got connect with joshua.sealand@workhorse.com through Jim Castelaz.", [], [P("p039a","Joshua Sealand","","joshua.sealand@workhorse.com")]),
+  C("c40", "Sensata",                     "prospect", ["EVSE"], "EV Sensing & Charging Components",           "sensata.com",         "2610", "", ["u1","u2"]),
+  C("c41", "Ampherr",                     "prospect", [],       "",                                           "",                    "3231"),
+  C("c42", "SparkCharge",                 "customer", ["EV"],   "Mobile EV Charging & Energy-as-a-Service",   "sparkcharge.com",     "1838", "Mark has direct contact with Adam Urban. They've been buying CCLs and have interest in SOM as well. Will grab beer.", ["u1"], [P("p042a","Adam Urban","","")]),
+];
+
+const BLANK = { company:"", type:"prospect", segment:[], industry:"", website:"", booth:"", visitedOurBooth:false, meetingComplete:false, lastDiscussed:"", assignedTo:[], notes:[], people:[], currentNote:{contactIds:[],discussed:"",actions:""} };
+
+function getMeetingStatus(company, agendaSlots, meetingComplete) {
+  const has = agendaSlots.some(d=>d.slots.some(s=>s.type==="meeting"&&s.company===company));
+  if (!has) return null;
+  return meetingComplete?"complete":"scheduled";
+}
+function getMeetingDetails(company, agendaSlots) {
+  for (const day of agendaSlots) {
+    const slot = day.slots.find(s=>s.type==="meeting"&&s.company===company);
+    if (slot) return { date:day.date, time:slot.time };
+  }
+  return null;
+}
+
+function Tag({ type }) {
+  const s = TAG_STYLES[type]||TAG_STYLES.prospect;
+  return React.createElement("span", { style:{ fontSize:9, fontWeight:600, padding:"2px 7px", borderRadius:20, background:s.bg, color:s.text, border:"1px solid "+s.border, letterSpacing:"0.05em", textTransform:"uppercase" } }, type);
+}
+function SegmentTag({ segment }) {
+  const segs = Array.isArray(segment)?segment:(segment?[segment]:[]);
+  if (!segs.length) return null;
+  return React.createElement("span", { style:{ display:"inline-flex", gap:4 } },
+    segs.map(seg=>{ const s=SEGMENT_STYLES[seg]; if(!s) return null; return React.createElement("span",{ key:seg, style:{ fontSize:11, fontWeight:600, padding:"3px 10px", borderRadius:20, background:s.bg, color:s.text, border:"1px solid "+s.border, letterSpacing:"0.04em" } }, seg); })
+  );
+}
+function SegmentPicker({ value, onChange }) {
+  const vals = Array.isArray(value)?value:(value?[value]:[]);
+  const toggle = seg => { if(!seg){onChange([]);return;} onChange(vals.includes(seg)?vals.filter(v=>v!==seg):[...vals,seg]); };
+  return (
+    <div style={{ marginBottom:14 }}>
+      <label style={{ display:"block", fontSize:12, fontWeight:500, color:CB_TEXT2, marginBottom:6, textTransform:"uppercase", letterSpacing:"0.06em" }}>Segment</label>
+      <div style={{ display:"flex", gap:8 }}>
+        {[null,"EV","EVSE"].map(seg=>{ const active=seg===null?vals.length===0:vals.includes(seg); const s=seg?SEGMENT_STYLES[seg]:null; return <button key={String(seg)} onClick={()=>toggle(seg)} style={{ flex:1, padding:"8px 0", borderRadius:8, border:"1px solid "+(active?(s?s.border:CB_BORDER2):CB_BORDER2), backgroundColor:active&&s?s.bg:active?CB_DARK2:CB_DARK3, color:active?(s?s.text:CB_TEXT):CB_TEXT2, fontSize:13, fontWeight:active?600:400, cursor:"pointer" }}>{seg??"—"}</button>; })}
+      </div>
+    </div>
+  );
+}
+function Avatar({ userIds=[], size=24 }) {
+  const users = userIds.map(id=>TEAM.find(t=>t.id===id)).filter(Boolean);
+  if (!users.length) return null;
+  return <div style={{ display:"flex" }}>{users.map((u,i)=><div key={u.id} style={{ marginLeft:i===0?0:-7, zIndex:users.length-i, width:size, height:size, borderRadius:"50%", background:u.color, display:"flex", alignItems:"center", justifyContent:"center", fontSize:size*0.33, fontWeight:700, color:"#fff", border:"2px solid #242424" }}>{u.initials}</div>)}</div>;
+}
+function Modal({ title, onClose, children }) {
+  return (
+    <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.75)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:300, padding:16 }}>
+      <div style={{ background:CB_DARK2, border:"1px solid "+CB_BORDER2, borderRadius:14, padding:24, width:"100%", maxWidth:460, maxHeight:"90vh", overflowY:"auto" }}>
+        <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:20 }}>
+          <span style={{ fontSize:16, fontWeight:600, color:CB_TEXT }}>{title}</span>
+          <button onClick={onClose} style={{ background:"transparent", border:"none", color:CB_TEXT2, fontSize:22, cursor:"pointer" }}>x</button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+function Field({ label, value, onChange, placeholder }) {
+  return (
+    <div style={{ marginBottom:14 }}>
+      <label style={{ display:"block", fontSize:12, fontWeight:500, color:CB_TEXT2, marginBottom:6, textTransform:"uppercase", letterSpacing:"0.06em" }}>{label}</label>
+      <input value={value} onChange={e=>onChange(e.target.value)} placeholder={placeholder} style={{ width:"100%", background:CB_DARK3, border:"1px solid "+CB_BORDER2, borderRadius:10, padding:"12px 14px", fontSize:16, color:CB_TEXT, boxSizing:"border-box", outline:"none", fontFamily:"inherit", WebkitAppearance:"none" }} />
+    </div>
+  );
+}
+function AutoTA({ value, onChange, placeholder, style }) {
+  const r = useRef();
+  useEffect(()=>{ if(!r.current) return; r.current.style.height="auto"; r.current.style.height=r.current.scrollHeight+"px"; },[value]);
+  return <textarea ref={r} value={value} onChange={e=>onChange(e.target.value)} placeholder={placeholder} rows={1} style={{ ...style, overflow:"hidden" }} />;
+}
+function DelConfirm({ onDelete }) {
+  const [c,setC] = useState(false);
+  return c
+    ? <div style={{ display:"flex", gap:8 }}><button onClick={()=>setC(false)} style={{ flex:1, padding:"12px 0", background:"transparent", border:"1px solid rgba(255,255,255,0.14)", borderRadius:10, fontSize:14, color:CB_TEXT2, cursor:"pointer" }}>Cancel</button><button onClick={onDelete} style={{ flex:1, padding:"12px 0", background:"rgba(200,50,50,0.15)", border:"1px solid rgba(255,80,80,0.4)", borderRadius:10, fontSize:14, fontWeight:600, color:"rgba(255,110,110,0.95)", cursor:"pointer" }}>Yes, delete</button></div>
+    : <button onClick={()=>setC(true)} style={{ width:"100%", padding:"12px 0", background:"transparent", border:"1px solid rgba(255,80,80,0.2)", borderRadius:10, fontSize:14, color:"rgba(255,100,100,0.45)", cursor:"pointer" }}>Delete contact</button>;
+}
+function StaticIntel({ company }) {
+  const bullets = INTEL[company];
+  if (!bullets || !bullets.length) return null;
+  return (
+    <div style={{ marginBottom:24 }}>
+      <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:10 }}>
+        <span style={{ fontSize:11, fontWeight:700, color:CB_PURPLE, textTransform:"uppercase", letterSpacing:"0.08em" }}>AI Intel</span>
+      </div>
+      <div style={{ background:"rgba(155,127,232,0.05)", border:"1px solid rgba(155,127,232,0.2)", borderRadius:10, padding:"14px 16px", display:"flex", flexDirection:"column", gap:12 }}>
+        {bullets.map((b,i)=>(
+          <div key={i} style={{ display:"flex", gap:10, alignItems:"flex-start" }}>
+            <div style={{ width:6, height:6, borderRadius:"50%", background:CB_PURPLE, flexShrink:0, marginTop:6 }} />
+            <div style={{ flex:1 }}>
+              <div style={{ fontSize:13, color:CB_TEXT, lineHeight:1.6 }}>{b.point}</div>
+              {b.url&&<a href={b.url} target="_blank" rel="noreferrer" style={{ fontSize:11, color:CB_PURPLE, textDecoration:"none", opacity:0.7, display:"inline-flex", alignItems:"center", gap:4, marginTop:3 }}>{(()=>{ try { return new URL(b.url).hostname.replace("www.",""); } catch { return b.url.slice(0,40); } })()}</a>}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function AgendaRow({ slot, contact, isOpen, note, assignedIds, onCardClick, onNoteChange, onNoteSave, onToggleAssign }) {
+  const isMeeting=slot.type==="meeting", isBreak=slot.type==="break", isEvent=slot.type==="event", isSocial=slot.type==="social";
+  const dotColor=isMeeting?CB_ORANGE:isBreak?"#555":isSocial?"#C47FE8":"#378ADD";
+  const cardBg=isMeeting?"rgba(232,97,26,0.07)":isBreak?"transparent":isSocial?"rgba(155,127,232,0.07)":"rgba(55,138,221,0.07)";
+  const cardBorder=isMeeting?"rgba(232,97,26,0.2)":isBreak?"transparent":isSocial?"rgba(155,127,232,0.2)":"rgba(55,138,221,0.18)";
+  const avatarIds=isMeeting?contact?.assignedTo:assignedIds;
+  const showAvatars=isMeeting?contact?.assignedTo?.length>0:((isEvent||isSocial)&&assignedIds?.length>0&&!isOpen);
+  return (
+    <div style={{ display:"flex", alignItems:"center", marginBottom:6 }}>
+      <div style={{ width:48, flexShrink:0, textAlign:"right", fontSize:12, fontWeight:600, color:CB_TEXT2 }}>{slot.time}</div>
+      <div style={{ width:8, flexShrink:0 }} />
+      <div style={{ width:10, height:10, borderRadius:"50%", background:dotColor, flexShrink:0, zIndex:1, boxShadow:isMeeting?"0 0 0 3px "+CB_ORANGE+"33":"none" }} />
+      <div onClick={onCardClick} style={{ flex:1, marginLeft:12, background:cardBg, border:"1px solid "+cardBorder, borderRadius:10, padding:isBreak?"6px 14px":"10px 14px", cursor:!isBreak?"pointer":"default" }}>
+        <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", gap:10 }}>
+          <div style={{ flex:1, minWidth:0 }}>
+            <span style={{ fontSize:15, fontWeight:isMeeting?600:400, color:isMeeting?CB_TEXT:CB_TEXT2 }}>{slot.company}</span>
+          </div>
+          <div style={{ display:"flex", alignItems:"center", gap:8, flexShrink:0 }}>
+            {slot.booth&&<span style={{ fontSize:14, fontWeight:700, color:CB_ORANGE_LIGHT }}>Booth {slot.booth}</span>}
+            {isMeeting&&<span style={{ fontSize:10, padding:"2px 8px", borderRadius:6, background:"rgba(232,97,26,0.15)", color:CB_ORANGE_LIGHT, border:"1px solid rgba(232,97,26,0.3)", textTransform:"uppercase", letterSpacing:"0.05em", fontWeight:700 }}>Meeting</span>}
+            {showAvatars&&<Avatar userIds={avatarIds} size={26} />}
+          </div>
+        </div>
+        {note&&!isOpen&&<div style={{ fontSize:11, color:CB_TEXT3, marginTop:4, fontStyle:"italic" }}>{note.length>50?note.slice(0,50)+"...":note}</div>}
+        {isOpen&&(
+          <div onClick={e=>e.stopPropagation()} style={{ marginTop:10, borderTop:"1px solid "+CB_BORDER, paddingTop:10 }}>
+            {(isEvent||isSocial)&&(
+              <div style={{ display:"flex", gap:10, marginBottom:10 }}>
+                {TEAM.map(u=>{ const active=(assignedIds||[]).includes(u.id); return (
+                  <div key={u.id} onClick={e=>{ e.stopPropagation(); onToggleAssign(u.id); }} style={{ display:"flex", flexDirection:"column", alignItems:"center", gap:4, cursor:"pointer" }}>
+                    <div style={{ width:36, height:36, borderRadius:"50%", background:active?u.color:u.color+"33", display:"flex", alignItems:"center", justifyContent:"center", fontSize:11, fontWeight:700, color:active?"#fff":u.color+"99", border:active?"2px solid "+u.color:"2px solid transparent" }}>{u.initials}</div>
+                    <span style={{ fontSize:10, color:active?CB_TEXT:CB_TEXT3 }}>{u.name.split(" ")[0]}</span>
+                  </div>
+                ); })}
+              </div>
+            )}
+            <AutoTA value={note} onChange={onNoteChange} placeholder="Add a note..." style={{ width:"100%", background:CB_DARK2, border:"1px solid "+CB_BORDER2, borderRadius:8, padding:"8px 10px", fontSize:13, color:CB_TEXT, boxSizing:"border-box", outline:"none", fontFamily:"inherit", resize:"none", lineHeight:1.5 }} />
+            <button onClick={e=>{ e.stopPropagation(); onNoteSave(); }} style={{ marginTop:6, fontSize:12, padding:"5px 12px", background:CB_ORANGE, border:"none", borderRadius:7, color:"#fff", fontWeight:600, cursor:"pointer" }}>Save</button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ContactCard({ c, onClick }) {
+  const segs=Array.isArray(c.segment)?c.segment:(c.segment?[c.segment]:[]);
+  const bl=segs.includes("EVSE")?CB_ORANGE:segs.includes("EV")?EV_GREEN:"rgba(255,255,255,0.15)";
+  return (
+    <div onClick={onClick} style={{ display:"flex", alignItems:"center", gap:12, background:CB_DARK2, border:"1px solid "+CB_BORDER, borderRadius:12, padding:"9px 14px", cursor:"pointer", borderLeft:"3px solid "+bl }}>
+      <div style={{ flex:1, minWidth:0 }}>
+        <div style={{ fontSize:16, fontWeight:800, color:"#FFFFFF", marginBottom:3, letterSpacing:"-0.02em", lineHeight:1.1 }}>{c.company}</div>
+        <Tag type={c.type} />
+      </div>
+      <div style={{ display:"flex", flexDirection:"column", alignItems:"flex-end", gap:5, flexShrink:0 }}>
+        <span style={{ fontSize:13, fontWeight:700, color:CB_ORANGE_LIGHT, visibility:c.booth?"visible":"hidden" }}>Booth {c.booth||"—"}</span>
+        <Avatar userIds={c.assignedTo} size={26} />
+      </div>
+    </div>
+  );
+}
+
+function SectionDivider({ label }) {
+  return (
+    <div style={{ paddingTop:14, paddingBottom:14, display:"flex", alignItems:"center", gap:12 }}>
+      <div style={{ flex:1, height:1, background:CB_BORDER2 }} />
+      <span style={{ fontSize:13, fontWeight:700, color:CB_TEXT2, textTransform:"uppercase", letterSpacing:"0.08em" }}>{label}</span>
+      <div style={{ flex:1, height:1, background:CB_BORDER2 }} />
+    </div>
+  );
+}
+
+function App() {
+  const [contacts,setContacts]             = useState(INIT_CONTACTS);
+  const [search,setSearch]                 = useState("");
+  const [searchOpen,setSearchOpen]         = useState(false);
+  const [filterType,setFilterType]         = useState("all");
+  const [selectedId,setSelectedId]         = useState(null);
+  const [showAdd,setShowAdd]               = useState(false);
+  const [showEdit,setShowEdit]             = useState(false);
+  const [form,setForm]                     = useState(BLANK);
+  const [editForm,setEditForm]             = useState(null);
+  const [showAddPerson,setShowAddPerson]   = useState(false);
+  const [newPerson,setNewPerson]           = useState({name:"",title:"",email:"",phone:"",cardImage:null});
+  const [selPersonId,setSelPersonId]       = useState(null);
+  const [editPerson,setEditPerson]         = useState(null);
+  const [viewCard,setViewCard]             = useState(null);
+  const [tab,setTab]                       = useState("contacts");
+  const [navSrc,setNavSrc]                 = useState(null);
+  const [agendaDay,setAgendaDay]           = useState(0);
+  const [agendaNotes,setAgendaNotes]       = useState({});
+  const [agendaNoteOpen,setAgendaNoteOpen] = useState(null);
+  const [agendaAssign,setAgendaAssign]     = useState(INIT_AGENDA_ASSIGN);
+  const [agendaSlots,setAgendaSlots]       = useState(AGENDA_DAYS.map(d=>({...d,slots:[...d.slots]})));
+  const [showAddMtg,setShowAddMtg]         = useState(false);
+  const [mtgForm,setMtgForm]               = useState({time:"",company:"",booth:"",descriptor:"",isNew:false,newIndustry:"",newWebsite:"",newType:"prospect",newSegment:[]});
+  const [editNoteId,setEditNoteId]         = useState(null);
+  const [editNoteForm,setEditNoteForm]     = useState(null);
+
+  // sync status: "idle" | "loading" | "saving" | "synced" | "error" | "local"
+  const [syncStatus,setSyncStatus]         = useState(api.enabled ? "loading" : "local");
+  const [, forceRerender]                  = useState(0);
+
+  // Initial load from Neon
+  useEffect(() => {
+    if (!api.enabled) return;
+    (async () => {
+      try {
+        const [users, dbContacts, dbAgenda, dbIntel] = await Promise.all([
+          api.listUsers(), api.listContacts(), api.listAgenda(), api.listIntel(),
+        ]);
+        // Mutate TEAM/INTEL in place so existing module-level refs stay valid
+        TEAM.length = 0;
+        users.forEach(u => TEAM.push({ id: u.id, name: u.name, initials: u.initials, color: u.color }));
+        Object.keys(INTEL).forEach(k => delete INTEL[k]);
+        dbIntel.forEach(r => {
+          (INTEL[r.company] = INTEL[r.company] || []).push({ point: r.point, url: r.url });
+        });
+        setContacts(dbContacts.map(dbToContact));
+        // Rebuild agenda days+slots from flat agenda_slots rows
+        const byDay = {};
+        dbAgenda.forEach(s => {
+          if (!byDay[s.day_idx]) byDay[s.day_idx] = { date: s.day_date, label: s.day_label, slots: [] };
+          byDay[s.day_idx].slots.push({ time: s.time, type: s.type, company: s.company, booth: s.booth || "", descriptor: s.descriptor || "" });
+        });
+        setAgendaSlots(Object.keys(byDay).sort((a,b)=>+a-+b).map(k => byDay[k]));
+        const assign = {};
+        dbAgenda.forEach(s => { if (Array.isArray(s.assigned_to) && s.assigned_to.length) assign[s.id] = s.assigned_to; });
+        setAgendaAssign(assign);
+        forceRerender(n => n + 1);
+        setSyncStatus("synced");
+      } catch (e) {
+        console.error("Neon load failed:", e);
+        setSyncStatus("error");
+      }
+    })();
+  }, []);
+
+  // Debounced contact write-back
+  const prevContactsRef = useRef(null);
+  useEffect(() => {
+    if (!api.enabled) return;
+    if (syncStatus === "loading") return;
+    const prev = prevContactsRef.current;
+    prevContactsRef.current = contacts;
+    if (prev === null) return;                                 // first run after load
+    const prevById = new Map(prev.map(c => [c.id, c]));
+    const currById = new Map(contacts.map(c => [c.id, c]));
+    const changed = contacts
+      .map((c, i) => ({ c, i, old: prevById.get(c.id) }))
+      .filter(({ c, old }) => !old || JSON.stringify(old) !== JSON.stringify(c));
+    const removed = prev.filter(c => !currById.has(c.id));
+    if (!changed.length && !removed.length) return;
+    setSyncStatus("saving");
+    const t = setTimeout(async () => {
+      try {
+        for (const { c, i } of changed) await api.upsertContact(contactToDb(c, i));
+        for (const r of removed) await api.deleteContact(r.id);
+        setSyncStatus("synced");
+      } catch (e) {
+        console.error("Neon save failed:", e);
+        setSyncStatus("error");
+      }
+    }, 600);
+    return () => clearTimeout(t);
+  }, [contacts]);
+
+  // Debounced agenda write-back (slots + assignments)
+  const prevAgendaRef = useRef(null);
+  useEffect(() => {
+    if (!api.enabled) return;
+    if (syncStatus === "loading") return;
+    const flatten = () => {
+      const rows = [];
+      let order = 0;
+      agendaSlots.forEach((d, dayIdx) => {
+        d.slots.forEach(s => {
+          const id = dayIdx + "::" + s.time + "::" + s.company;
+          rows.push({
+            id, day_idx: dayIdx, day_label: d.label, day_date: d.date,
+            time: s.time, type: s.type, company: s.company,
+            booth: s.booth || "", descriptor: s.descriptor || "",
+            assigned_to: agendaAssign[id] || [],
+            notes: "",
+            sort_order: order++,
+          });
+        });
+      });
+      return rows;
+    };
+    const curr = flatten();
+    const prev = prevAgendaRef.current;
+    prevAgendaRef.current = curr;
+    if (prev === null) return;
+    const prevById = new Map(prev.map(r => [r.id, r]));
+    const currIds = new Set(curr.map(r => r.id));
+    const changed = curr.filter(r => {
+      const old = prevById.get(r.id);
+      return !old || JSON.stringify(old) !== JSON.stringify(r);
+    });
+    const removed = prev.filter(r => !currIds.has(r.id));
+    if (!changed.length && !removed.length) return;
+    setSyncStatus("saving");
+    const t = setTimeout(async () => {
+      try {
+        for (const r of changed) await api.upsertAgendaSlot(r);
+        for (const r of removed) await api.deleteAgendaSlot(r.id);
+        setSyncStatus("synced");
+      } catch (e) {
+        console.error("Agenda save failed:", e);
+        setSyncStatus("error");
+      }
+    }, 600);
+    return () => clearTimeout(t);
+  }, [agendaSlots, agendaAssign]);
+
+  const searchRef=useRef(); const searchContainerRef=useRef();
+  useEffect(()=>{
+    if(!searchOpen) return;
+    const h=e=>{ if(searchContainerRef.current&&!searchContainerRef.current.contains(e.target)){setSearchOpen(false);setSearch("");} };
+    document.addEventListener("mousedown",h); return()=>document.removeEventListener("mousedown",h);
+  },[searchOpen]);
+
+  const ct=contacts.find(c=>c.id===selectedId);
+  const f=k=>v=>setForm(p=>({...p,[k]:v}));
+  const ef=k=>v=>setEditForm(p=>({...p,[k]:v}));
+  const normaliseSegment=c=>Array.isArray(c.segment)?c.segment:(c.segment?[c.segment]:[]);
+
+  const addContact=()=>{ if(!form.company.trim()) return; setContacts(p=>[...p,{...form,id:"c"+Date.now()}]); setForm(BLANK); setShowAdd(false); };
+  const saveEdit=()=>{ setContacts(p=>p.map(c=>c.id===editForm.id?editForm:c)); setShowEdit(false); };
+  const delContact=id=>{ setContacts(p=>p.filter(c=>c.id!==id)); goBack(); };
+  const goBack=()=>{ if(selPersonId){setSelPersonId(null);setEditPerson(null);return;} if(selectedId){setSelectedId(null);if(navSrc){setTab(navSrc);setNavSrc(null);}} };
+  const toggleAssign=(cid,uid)=>setContacts(p=>p.map(c=>{ if(c.id!==cid) return c; const a=c.assignedTo||[]; return{...c,assignedTo:a.includes(uid)?a.filter(x=>x!==uid):[...a,uid]}; }));
+  const updLastDisc=(cid,v)=>setContacts(p=>p.map(c=>c.id===cid?{...c,lastDiscussed:v}:c));
+  const updNote=(k,v)=>setContacts(p=>p.map(c=>c.id===selectedId?{...c,currentNote:{...(c.currentNote||{}),[k]:v}}:c));
+  const addPerson=cid=>{ if(!newPerson.name.trim()) return; setContacts(p=>p.map(c=>c.id===cid?{...c,people:[...(c.people||[]),{id:"p"+Date.now(),...newPerson}]}:c)); setNewPerson({name:"",title:"",email:"",phone:"",cardImage:null}); setShowAddPerson(false); };
+  const savePerson=cid=>{ if(!editPerson?.name.trim()) return; setContacts(p=>p.map(c=>c.id===cid?{...c,people:c.people.map(p=>p.id===editPerson.id?editPerson:p)}:c)); setEditPerson(null); setSelPersonId(null); };
+  const delPerson=(cid,pid)=>setContacts(p=>p.map(c=>c.id===cid?{...c,people:c.people.filter(p=>p.id!==pid)}:c));
+  const toggleCtPerson=pid=>setContacts(p=>p.map(c=>{ if(c.id!==selectedId) return c; const ids=c.currentNote?.contactIds||[]; return{...c,currentNote:{...c.currentNote,contactIds:ids.includes(pid)?ids.filter(x=>x!==pid):[...ids,pid]}}; }));
+  const saveEditNote=()=>{ if(!editNoteForm) return; setContacts(p=>p.map(c=>c.id===selectedId?{...c,notes:c.notes.map(n=>n.id===editNoteId?{...n,discussed:editNoteForm.discussed,actions:editNoteForm.actions,contactIds:editNoteForm.contactIds}:n)}:c)); setEditNoteId(null); setEditNoteForm(null); };
+  const delNote=nid=>{ setContacts(p=>p.map(c=>c.id===selectedId?{...c,notes:c.notes.filter(n=>n.id!==nid)}:c)); setEditNoteId(null); setEditNoteForm(null); };
+
+  const saveMtg=()=>{
+    const{time,company,booth,descriptor,isNew,newIndustry,newWebsite,newType,newSegment}=mtgForm;
+    if(!time.trim()||!company.trim()) return;
+    if(isNew) setContacts(p=>[...p,{...BLANK,id:"c"+Date.now(),company:company.trim(),industry:newIndustry,website:newWebsite,type:newType,segment:newSegment,booth}]);
+    setAgendaSlots(days=>days.map((d,i)=>i!==agendaDay?d:{...d,slots:[...d.slots,{time:time.trim(),type:"meeting",company:company.trim(),booth:booth.trim(),descriptor:descriptor.trim()}].sort((a,b)=>a.time.localeCompare(b.time))}));
+    setMtgForm({time:"",company:"",booth:"",descriptor:"",isNew:false,newIndustry:"",newWebsite:"",newType:"prospect",newSegment:[]});
+    setShowAddMtg(false);
+  };
+
+  const filtered=contacts.map(c=>({...c,segment:normaliseSegment(c)})).filter(c=>{ const q=search.toLowerCase(); return(!q||c.company.toLowerCase().includes(q)||(c.industry||"").toLowerCase().includes(q))&&(filterType==="all"||c.segment.includes(filterType)); }).sort((a,b)=>a.company.localeCompare(b.company));
+  const activeContacts=filtered.filter(c=>getMeetingStatus(c.company,agendaSlots,c.meetingComplete)!=="complete");
+  const completedContacts=filtered.filter(c=>getMeetingStatus(c.company,agendaSlots,c.meetingComplete)==="complete");
+
+  const hdr={background:"rgba(28,28,28,0.4)",backdropFilter:"blur(24px) saturate(180%)",WebkitBackdropFilter:"blur(24px) saturate(180%)",borderBottom:"1px solid "+CB_BORDER,padding:"calc(14px + env(safe-area-inset-top)) 20px 14px",display:"flex",alignItems:"center",justifyContent:"space-between",position:"sticky",top:0,zIndex:100};
+
+  return (
+    <div style={{ background:CB_DARK, minHeight:"100vh", fontFamily:"-apple-system,'SF Pro Display','Inter',sans-serif", color:CB_TEXT, paddingBottom:"calc(80px + env(safe-area-inset-bottom))", WebkitTapHighlightColor:"transparent" }}>
+      <div style={hdr}>
+        <div style={{ display:"flex", alignItems:"center", gap:10 }}>
+          <div style={{ width:8, height:28, background:CB_ORANGE, borderRadius:2 }} />
+          <div>
+            <div style={{ fontSize:15, fontWeight:700, color:CB_TEXT }}>chargebyte</div>
+            <div style={{ fontSize:11, color:CB_TEXT2, letterSpacing:"0.03em" }}>ACT EXPO 2026 · LAS VEGAS · BOOTH {MY_BOOTH}</div>
+          </div>
+        </div>
+        <div style={{ display:"flex", alignItems:"center", gap:8 }}>
+          {(() => {
+            const map = {
+              local:   { dot:"rgba(255,255,255,0.25)", label:"local" },
+              loading: { dot:CB_ORANGE_LIGHT,           label:"loading" },
+              saving:  { dot:CB_ORANGE_LIGHT,           label:"saving" },
+              synced:  { dot:CB_GREEN,                  label:"synced" },
+              error:   { dot:"#E04848",                 label:"error" },
+              idle:    { dot:"rgba(255,255,255,0.25)", label:"idle" },
+            };
+            const s = map[syncStatus] || map.idle;
+            return (
+              <div title={"DB sync: "+s.label} style={{ display:"flex", alignItems:"center", gap:6, fontSize:11, color:CB_TEXT3 }}>
+                <span style={{ width:8, height:8, borderRadius:8, background:s.dot, display:"inline-block" }} />
+                {s.label}
+              </div>
+            );
+          })()}
+          <a href={"https://actexpo2026.mapyourshow.com/8_0/floorplan/index.cfm?selectedBooth="+MY_BOOTH} target="_blank" rel="noreferrer" style={{ fontSize:12, fontWeight:600, color:CB_TEXT2, textDecoration:"none", background:"rgba(255,255,255,0.07)", border:"1px solid "+CB_BORDER2, borderRadius:8, padding:"6px 12px" }}>Floor Plan</a>
+        </div>
+      </div>
+
+      {tab==="contacts"&&!selectedId&&(
+        <div style={{ maxWidth:860, margin:"0 auto", padding:"20px 16px 0" }}>
+          <div style={{ display:"flex", gap:8, marginBottom:0 }}>
+            {searchOpen?(
+              <div ref={searchContainerRef} style={{ flex:1, display:"flex", alignItems:"center", background:CB_DARK2, border:"1px solid "+CB_BORDER2, borderRadius:14, overflow:"hidden", minHeight:54 }}>
+                <input ref={searchRef} value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search contacts..." autoFocus style={{ flex:1, background:"transparent", border:"none", padding:"0 12px", fontSize:14, color:CB_TEXT, outline:"none", fontFamily:"inherit" }} />
+                <button onClick={()=>{setSearch("");setSearchOpen(false);}} style={{ background:"transparent", border:"none", color:CB_TEXT3, fontSize:20, cursor:"pointer", padding:"0 14px" }}>x</button>
+              </div>
+            ):(
+              <div style={{ display:"flex", gap:8, flex:1 }}>
+                {[["All","all","rgba(255,255,255,0.3)","transparent","rgba(255,255,255,0.3)"],["EV","EV","rgba(80,220,110,0.4)","rgba(80,220,110,0.08)",EV_GREEN],["EVSE","EVSE","rgba(232,97,26,0.4)","rgba(232,97,26,0.08)",CB_ORANGE]].map(([label,key,bc,bg,lc])=>{
+                  const active=filterType===key;
+                  return (
+                    <div key={key} onClick={()=>{setFilterType(key);setSearch("");}} style={{ flex:"1 1 0", minWidth:0, overflow:"hidden", background:active?bg:CB_DARK2, borderTop:"1px solid "+(active?bc:CB_BORDER), borderRight:"1px solid "+(active?bc:CB_BORDER), borderBottom:"1px solid "+(active?bc:CB_BORDER), borderLeft:"3px solid "+(active?lc:key==="EV"?EV_GREEN:key==="EVSE"?CB_ORANGE:"rgba(255,255,255,0.15)"), borderRadius:14, padding:"16px 12px", cursor:"pointer" }}>
+                      <div style={{ fontSize:16, fontWeight:800, color:"#FFFFFF", letterSpacing:"-0.02em", lineHeight:1.1, whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis" }}>{label}</div>
+                    </div>
+                  );
+                })}
+                <button onClick={()=>{setSearchOpen(true);setFilterType("all");}} style={{ width:44, display:"flex", alignItems:"center", justifyContent:"center", background:CB_DARK2, border:"1px solid "+CB_BORDER, borderRadius:12, cursor:"pointer", flexShrink:0 }}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke={CB_TEXT2} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                </button>
+              </div>
+            )}
+            <button onClick={()=>{setForm(BLANK);setShowAdd(true);}} style={{ display:"flex", alignItems:"center", gap:4, background:"rgba(232,97,26,0.9)", border:"none", borderRadius:14, padding:"9px 16px", fontSize:13, fontWeight:600, color:"#fff", cursor:"pointer", flexShrink:0 }}>
+              <span style={{ fontSize:16, lineHeight:1 }}>+</span> Add
+            </button>
+          </div>
+          <SectionDivider label="Companies" />
+          <div style={{ display:"flex", flexDirection:"column", gap:8 }}>
+            {activeContacts.map(c=><ContactCard key={c.id} c={c} onClick={()=>{setNavSrc("contacts");setSelectedId(c.id);}} />)}
+          </div>
+          {completedContacts.length>0&&(<>
+            <SectionDivider label="Meeting complete" />
+            <div style={{ display:"flex", flexDirection:"column", gap:8 }}>
+              {completedContacts.map(c=><ContactCard key={c.id} c={c} onClick={()=>{setNavSrc("contacts");setSelectedId(c.id);}} />)}
+            </div>
+          </>)}
+        </div>
+      )}
+
+      {tab==="contacts"&&ct&&(
+        <div style={{ position:"fixed", inset:0, background:CB_DARK, zIndex:150, overflowY:"auto" }}>
+          <div style={{ minHeight:"100dvh", paddingBottom:"calc(80px + env(safe-area-inset-bottom))" }}>
+            <div style={{ ...hdr, zIndex:10 }}>
+              <button onClick={goBack} style={{ display:"flex", alignItems:"center", gap:6, background:"transparent", border:"none", color:CB_ORANGE_LIGHT, fontSize:16, fontWeight:500, cursor:"pointer", padding:"8px 0", minHeight:44 }}>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+                {navSrc==="agenda"?"Agenda":"Contacts"}
+              </button>
+              <div />
+            </div>
+            <div style={{ maxWidth:680, margin:"0 auto", padding:"28px 20px 40px" }}>
+              <div style={{ display:"flex", alignItems:"flex-start", justifyContent:"space-between", marginBottom:20, gap:12 }}>
+                <div>
+                  <div style={{ fontSize:26, fontWeight:700, color:CB_TEXT, lineHeight:1.2 }}>{ct.company}</div>
+                  <div style={{ fontSize:14, color:CB_TEXT2, marginTop:4 }}>{ct.industry||"—"}</div>
+                </div>
+                <button onClick={()=>{setEditForm({...ct,segment:normaliseSegment(ct)});setShowEdit(true);}} style={{ flexShrink:0, fontSize:12, fontWeight:600, color:CB_ORANGE_LIGHT, background:"rgba(232,97,26,0.1)", border:"1px solid rgba(232,97,26,0.25)", borderRadius:7, padding:"4px 10px", cursor:"pointer" }}>Edit</button>
+              </div>
+              <div style={{ display:"flex", gap:8, flexWrap:"wrap", marginBottom:24 }}>
+                <Tag type={ct.type} />
+                <SegmentTag segment={ct.segment} />
+                {ct.booth&&<span style={{ fontSize:11, padding:"3px 10px", borderRadius:20, background:"rgba(255,255,255,0.06)", color:CB_TEXT2, border:"1px solid "+CB_BORDER2 }}>Booth {ct.booth}</span>}
+                <span onClick={()=>setContacts(p=>p.map(c=>c.id===ct.id?{...c,visitedOurBooth:!c.visitedOurBooth}:c))} style={{ fontSize:11, padding:"3px 10px", borderRadius:20, background:ct.visitedOurBooth?"rgba(29,158,117,0.15)":"rgba(255,255,255,0.04)", color:ct.visitedOurBooth?"#1D9E75":CB_TEXT3, border:"1px solid "+(ct.visitedOurBooth?"rgba(29,158,117,0.4)":CB_BORDER), cursor:"pointer", display:"flex", alignItems:"center", gap:5, fontWeight:ct.visitedOurBooth?600:400 }}>
+                  Booth visitor
+                </span>
+              </div>
+
+              <div style={{ marginBottom:24 }}>
+                <div style={{ fontSize:11, fontWeight:500, color:CB_TEXT2, textTransform:"uppercase", letterSpacing:"0.06em", marginBottom:12 }}>Assigned to</div>
+                <div style={{ display:"flex", gap:14 }}>
+                  {TEAM.map(u=>{ const active=(ct.assignedTo||[]).includes(u.id); return (
+                    <div key={u.id} onClick={()=>toggleAssign(ct.id,u.id)} style={{ display:"flex", flexDirection:"column", alignItems:"center", gap:6, cursor:"pointer" }}>
+                      <div style={{ width:48, height:48, borderRadius:"50%", background:active?u.color:u.color+"33", display:"flex", alignItems:"center", justifyContent:"center", fontSize:14, fontWeight:700, color:active?"#fff":u.color+"99", border:active?"2.5px solid "+u.color:"2px solid transparent", boxShadow:active?"0 0 0 3px "+u.color+"33":"none" }}>{u.initials}</div>
+                      <span style={{ fontSize:11, color:active?CB_TEXT:CB_TEXT3, fontWeight:active?500:400 }}>{u.name.split(" ")[0]}</span>
+                    </div>
+                  ); })}
+                </div>
+              </div>
+
+              {ct.website&&(
+                <div style={{ marginBottom:24 }}>
+                  <div style={{ background:CB_DARK3, borderRadius:8, padding:"10px 14px", border:"1px solid "+CB_BORDER, display:"inline-block" }}>
+                    <div style={{ fontSize:10, color:CB_TEXT3, textTransform:"uppercase", letterSpacing:"0.06em", marginBottom:3 }}>Website</div>
+                    <a href={ct.website.startsWith("http")?ct.website:"https://"+ct.website} target="_blank" rel="noreferrer" style={{ fontSize:13, color:CB_ORANGE_LIGHT, textDecoration:"none" }}>{ct.website}</a>
+                  </div>
+                </div>
+              )}
+
+              <StaticIntel company={ct.company} />
+
+              <div style={{ marginBottom:24 }}>
+                <div style={{ fontSize:11, fontWeight:500, color:CB_TEXT2, textTransform:"uppercase", letterSpacing:"0.06em", marginBottom:8 }}>Last discussed</div>
+                <AutoTA value={ct.lastDiscussed} onChange={v=>updLastDisc(ct.id,v)} placeholder="Brief summary of last conversation..." style={{ width:"100%", background:CB_DARK3, border:"1px solid "+CB_BORDER2, borderRadius:10, padding:"10px 12px", fontSize:13, color:CB_TEXT, resize:"none", outline:"none", fontFamily:"inherit", lineHeight:1.5, boxSizing:"border-box" }} />
+              </div>
+
+              <div style={{ marginBottom:24 }}>
+                <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:12 }}>
+                  <div style={{ fontSize:11, fontWeight:500, color:CB_TEXT2, textTransform:"uppercase", letterSpacing:"0.06em" }}>Contacts</div>
+                  <button onClick={()=>{setNewPerson({name:"",title:"",email:"",phone:"",cardImage:null});setShowAddPerson(true);}} style={{ display:"flex", alignItems:"center", gap:4, fontSize:12, fontWeight:600, color:CB_ORANGE_LIGHT, background:"rgba(232,97,26,0.1)", border:"1px solid rgba(232,97,26,0.25)", borderRadius:7, padding:"4px 10px", cursor:"pointer" }}><span style={{ fontSize:15 }}>+</span> Add person</button>
+                </div>
+                {(!ct.people||ct.people.length===0)&&!showAddPerson&&<div style={{ fontSize:13, color:CB_TEXT3, padding:"10px 0" }}>No contacts added yet</div>}
+                {(ct.people||[]).map(person=>(
+                  <div key={person.id} onClick={()=>{setSelPersonId(person.id);setEditPerson({...person});}} style={{ background:CB_DARK3, border:"1px solid "+CB_BORDER2, borderRadius:12, padding:"14px 16px", marginBottom:8, display:"flex", alignItems:"center", gap:12, cursor:"pointer" }}>
+                    <div style={{ width:36, height:36, borderRadius:"50%", background:"rgba(232,97,26,0.18)", display:"flex", alignItems:"center", justifyContent:"center", fontSize:13, fontWeight:700, color:CB_ORANGE_LIGHT, flexShrink:0 }}>{person.name.trim().split(" ").map(w=>w[0]).slice(0,2).join("").toUpperCase()}</div>
+                    <div style={{ flex:1, minWidth:0 }}>
+                      <div style={{ fontSize:14, fontWeight:600, color:CB_TEXT }}>{person.name}</div>
+                      {person.title&&<div style={{ fontSize:12, color:CB_TEXT2, marginTop:1 }}>{person.title}</div>}
+                    </div>
+                  </div>
+                ))}
+                {selPersonId&&(()=>{ const person=(ct.people||[]).find(p=>p.id===selPersonId); if(!person) return null; const ep=editPerson||{...person}; return (
+                  <div style={{ position:"fixed", inset:0, background:CB_DARK, zIndex:200, overflowY:"auto" }}>
+                    <div style={{ ...hdr, zIndex:10 }}>
+                      <button onClick={goBack} style={{ display:"flex", alignItems:"center", gap:6, background:"transparent", border:"none", color:CB_ORANGE_LIGHT, fontSize:16, fontWeight:500, cursor:"pointer", padding:"8px 0", minHeight:44 }}>
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+                        {ct.company}
+                      </button>
+                      <button onClick={()=>savePerson(ct.id)} style={{ fontSize:14, padding:"10px 18px", background:CB_ORANGE, border:"none", borderRadius:10, color:"#fff", fontWeight:600, cursor:"pointer", minHeight:44 }}>Save</button>
+                    </div>
+                    <div style={{ maxWidth:600, margin:"0 auto", padding:"28px 20px 80px" }}>
+                      <Field label="Name *" value={ep.name} onChange={v=>setEditPerson({...ep,name:v})} placeholder="Full name" />
+                      <Field label="Title"  value={ep.title||""} onChange={v=>setEditPerson({...ep,title:v})} placeholder="e.g. VP Engineering" />
+                      <Field label="Email"  value={ep.email||""} onChange={v=>setEditPerson({...ep,email:v})} placeholder="email@company.com" />
+                      <Field label="Phone"  value={ep.phone||""} onChange={v=>setEditPerson({...ep,phone:v})} placeholder="+1 (555) 000-0000" />
+                      <div style={{ marginBottom:24 }}>
+                        <label style={{ display:"block", fontSize:11, fontWeight:500, color:CB_TEXT2, marginBottom:5, textTransform:"uppercase", letterSpacing:"0.06em" }}>Business card photo</label>
+                        {ep.cardImage
+                          ?<div style={{ position:"relative" }}><img src={ep.cardImage} alt="card" onClick={()=>setViewCard(person.id)} style={{ width:"100%", borderRadius:8, border:"1px solid "+CB_BORDER2, cursor:"pointer" }} /><button onClick={()=>setEditPerson({...ep,cardImage:null})} style={{ position:"absolute", top:8, right:8, background:"rgba(0,0,0,0.65)", border:"none", color:"#fff", borderRadius:"50%", width:28, height:28, cursor:"pointer", fontSize:16 }}>x</button></div>
+                          :<label style={{ display:"flex", alignItems:"center", gap:8, padding:"10px 14px", background:CB_DARK3, border:"1px dashed "+CB_BORDER2, borderRadius:8, cursor:"pointer", color:CB_TEXT3, fontSize:13 }}>Photo business card<input type="file" accept="image/*" capture="environment" style={{ display:"none" }} onChange={e=>{ const file=e.target.files[0]; if(!file) return; const rd=new FileReader(); rd.onload=ev=>setEditPerson({...ep,cardImage:ev.target.result}); rd.readAsDataURL(file); }} /></label>
+                        }
+                      </div>
+                      <DelConfirm onDelete={()=>{delPerson(ct.id,person.id);setSelPersonId(null);setEditPerson(null);}} />
+                    </div>
+                    {viewCard===person.id&&ep.cardImage&&(
+                      <div onClick={()=>setViewCard(null)} style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.92)", zIndex:400, display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", padding:20 }}>
+                        <img src={ep.cardImage} alt="card" style={{ maxWidth:"100%", maxHeight:"80vh", borderRadius:10 }} />
+                        <div style={{ marginTop:16, fontSize:13, color:"rgba(255,255,255,0.4)" }}>Tap to close</div>
+                      </div>
+                    )}
+                  </div>
+                ); })()}
+                {showAddPerson&&(
+                  <div style={{ background:CB_DARK3, border:"1px solid "+CB_ORANGE, borderRadius:10, padding:14, marginBottom:8 }}>
+                    <div style={{ fontSize:11, fontWeight:600, color:CB_ORANGE_LIGHT, textTransform:"uppercase", letterSpacing:"0.06em", marginBottom:12 }}>New contact</div>
+                    <Field label="Name *" value={newPerson.name}      onChange={v=>setNewPerson(p=>({...p,name:v}))}  placeholder="Full name" />
+                    <Field label="Title"  value={newPerson.title||""} onChange={v=>setNewPerson(p=>({...p,title:v}))} placeholder="e.g. VP Engineering" />
+                    <Field label="Email"  value={newPerson.email}     onChange={v=>setNewPerson(p=>({...p,email:v}))} placeholder="email@company.com" />
+                    <Field label="Phone"  value={newPerson.phone}     onChange={v=>setNewPerson(p=>({...p,phone:v}))} placeholder="+1 (555) 000-0000" />
+                    <div style={{ display:"flex", gap:8, marginTop:4 }}>
+                      <button onClick={()=>{setShowAddPerson(false);setNewPerson({name:"",email:"",phone:"",title:"",cardImage:null});}} style={{ flex:1, padding:"8px 0", background:"transparent", border:"1px solid "+CB_BORDER2, borderRadius:8, fontSize:13, color:CB_TEXT2, cursor:"pointer" }}>Cancel</button>
+                      <button onClick={()=>addPerson(ct.id)} style={{ flex:1, padding:"8px 0", background:CB_ORANGE, border:"none", borderRadius:8, fontSize:13, fontWeight:600, color:"#fff", cursor:"pointer" }}>Save</button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:12 }}>
+                  <div style={{ fontSize:11, fontWeight:500, color:CB_TEXT2, textTransform:"uppercase", letterSpacing:"0.06em" }}>Meeting notes</div>
+                  {!ct.currentNote?._open&&<button onClick={()=>updNote("_open",true)} style={{ display:"flex", alignItems:"center", gap:4, fontSize:12, fontWeight:600, color:CB_ORANGE_LIGHT, background:"rgba(232,97,26,0.1)", border:"1px solid rgba(232,97,26,0.25)", borderRadius:7, padding:"4px 10px", cursor:"pointer" }}><span style={{ fontSize:15 }}>+</span> Add note</button>}
+                </div>
+                {(()=>{ const md=getMeetingDetails(ct.company,agendaSlots); if(!md) return null; const done=ct.meetingComplete; return (
+                  <div style={{ background:done?"rgba(29,158,117,0.08)":"rgba(232,97,26,0.07)", border:"1px solid "+(done?"rgba(29,158,117,0.3)":"rgba(232,97,26,0.2)"), borderRadius:12, padding:"12px 16px", display:"flex", alignItems:"center", gap:12, marginBottom:12 }}>
+                    <div style={{ flex:1 }}>
+                      <div style={{ fontSize:11, fontWeight:600, color:done?CB_GREEN:CB_ORANGE_LIGHT, textTransform:"uppercase", letterSpacing:"0.04em" }}>{done?"Meeting complete":"Scheduled"}</div>
+                      <div style={{ fontSize:13, color:CB_TEXT2, marginTop:1 }}>{md.date} - {md.time}</div>
+                    </div>
+                    <div onClick={()=>setContacts(p=>p.map(c=>c.id===ct.id?{...c,meetingComplete:!c.meetingComplete}:c))} style={{ width:22, height:22, borderRadius:6, border:"2px solid "+(done?CB_GREEN:CB_ORANGE_LIGHT), background:done?CB_GREEN:"transparent", display:"flex", alignItems:"center", justifyContent:"center", flexShrink:0, cursor:"pointer" }}>
+                      {done&&<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg>}
+                    </div>
+                  </div>
+                ); })()}
+                {ct.currentNote?._open&&(
+                  <div style={{ background:CB_DARK3, border:"1px solid "+CB_ORANGE, borderRadius:12, padding:14, marginBottom:16 }}>
+                    <div style={{ marginBottom:12 }}>
+                      <label style={{ display:"block", fontSize:11, fontWeight:500, color:CB_TEXT2, marginBottom:8, textTransform:"uppercase", letterSpacing:"0.06em" }}>Contact</label>
+                      {(!ct.people||ct.people.length===0)?<div style={{ fontSize:12, color:CB_TEXT3, fontStyle:"italic" }}>Add contacts above to tag them</div>:<div style={{ display:"flex", flexWrap:"wrap", gap:8 }}>{ct.people.map(p=>{ const sel=(ct.currentNote?.contactIds||[]).includes(p.id); return (<button key={p.id} onClick={()=>toggleCtPerson(p.id)} style={{ display:"flex", alignItems:"center", gap:7, padding:"6px 12px", borderRadius:20, border:"1px solid "+(sel?CB_ORANGE:CB_BORDER2), background:sel?"rgba(232,97,26,0.15)":CB_DARK2, color:sel?CB_ORANGE_LIGHT:CB_TEXT2, fontSize:13, fontWeight:sel?600:400, cursor:"pointer" }}>{p.name.split(" ")[0]}</button>); })}</div>}
+                    </div>
+                    {[["What was discussed","discussed","Key topics, demos shown..."],["Action items","actions","Follow-ups, next steps..."]].map(([lbl,key,ph])=>(
+                      <div key={key} style={{ marginBottom:12 }}>
+                        <label style={{ display:"block", fontSize:11, fontWeight:500, color:CB_TEXT2, marginBottom:5, textTransform:"uppercase", letterSpacing:"0.06em" }}>{lbl}</label>
+                        <AutoTA value={ct.currentNote?.[key]||""} onChange={v=>updNote(key,v)} placeholder={ph} style={{ width:"100%", background:CB_DARK2, border:"1px solid "+CB_BORDER2, borderRadius:8, padding:"10px 12px", fontSize:13, color:CB_TEXT, boxSizing:"border-box", outline:"none", fontFamily:"inherit", resize:"none", lineHeight:1.5 }} />
+                      </div>
+                    ))}
+                    <div style={{ display:"flex", gap:8, marginTop:4 }}>
+                      <button onClick={()=>setContacts(p=>p.map(c=>c.id===ct.id?{...c,currentNote:{contactIds:[],discussed:"",actions:"",_open:false}}:c))} style={{ flex:1, padding:"9px 0", background:"transparent", border:"1px solid "+CB_BORDER2, borderRadius:8, fontSize:13, color:CB_TEXT2, cursor:"pointer" }}>Cancel</button>
+                      <button onClick={()=>{ const n=ct.currentNote; if(!n?.discussed?.trim()&&!n?.actions?.trim()) return; const saved={id:"n"+Date.now(),date:new Date().toLocaleDateString("en-US",{month:"short",day:"numeric"}),contactIds:n.contactIds||[],discussed:n.discussed||"",actions:n.actions||""}; setContacts(p=>p.map(c=>c.id===ct.id?{...c,notes:[...(c.notes||[]),saved],currentNote:{contactIds:[],discussed:"",actions:"",_open:false}}:c)); }} style={{ flex:1, padding:"9px 0", background:CB_ORANGE, border:"none", borderRadius:8, fontSize:13, fontWeight:600, color:"#fff", cursor:"pointer" }}>Save note</button>
+                    </div>
+                  </div>
+                )}
+                {(!ct.notes||ct.notes.length===0)?<div style={{ fontSize:13, color:CB_TEXT3, padding:"8px 0", textAlign:"center" }}>No saved notes yet</div>:ct.notes.map(n=>{
+                  const nc=(n.contactIds||[]).map(id=>(ct.people||[]).find(p=>p.id===id)).filter(Boolean);
+                  const isEditing=editNoteId===n.id;
+                  return (
+                    <div key={n.id} style={{ background:CB_DARK3, border:"1px solid "+(isEditing?CB_ORANGE:CB_BORDER), borderRadius:12, padding:"14px 16px", marginBottom:10 }}>
+                      <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-start", marginBottom:8 }}>
+                        <div style={{ display:"flex", flexWrap:"wrap", gap:6 }}>
+                          {nc.length>0?nc.map(p=><span key={p.id} style={{ fontSize:12, fontWeight:600, color:CB_ORANGE_LIGHT, background:"rgba(232,97,26,0.1)", border:"1px solid rgba(232,97,26,0.2)", borderRadius:20, padding:"2px 10px" }}>{p.name.split(" ")[0]}</span>):<span style={{ fontSize:12, fontWeight:600, color:CB_TEXT }}>{n.metWith||"Team"}</span>}
+                        </div>
+                        <div style={{ display:"flex", alignItems:"center", gap:8, flexShrink:0, marginLeft:8 }}>
+                          <span style={{ fontSize:11, color:CB_TEXT3 }}>{n.date}</span>
+                          <button onClick={()=>{ if(isEditing){setEditNoteId(null);setEditNoteForm(null);}else{setEditNoteId(n.id);setEditNoteForm({discussed:n.discussed,actions:n.actions||"",contactIds:n.contactIds||[]});} }} style={{ background:"transparent", border:"1px solid "+(isEditing?CB_ORANGE:CB_BORDER2), borderRadius:7, padding:"3px 10px", fontSize:12, fontWeight:600, color:isEditing?CB_ORANGE_LIGHT:CB_TEXT2, cursor:"pointer" }}>{isEditing?"Cancel":"Edit"}</button>
+                        </div>
+                      </div>
+                      {isEditing?(
+                        <>
+                          {[["What was discussed","discussed","Key topics..."],["Action items","actions","Follow-ups..."]].map(([lbl,key,ph])=>(
+                            <div key={key} style={{ marginBottom:10 }}>
+                              <label style={{ display:"block", fontSize:11, fontWeight:500, color:CB_TEXT2, marginBottom:5, textTransform:"uppercase", letterSpacing:"0.06em" }}>{lbl}</label>
+                              <AutoTA value={editNoteForm[key]||""} onChange={v=>setEditNoteForm(p=>({...p,[key]:v}))} placeholder={ph} style={{ width:"100%", background:CB_DARK2, border:"1px solid "+CB_BORDER2, borderRadius:8, padding:"10px 12px", fontSize:13, color:CB_TEXT, boxSizing:"border-box", outline:"none", fontFamily:"inherit", resize:"none", lineHeight:1.5 }} />
+                            </div>
+                          ))}
+                          <div style={{ display:"flex", gap:8, marginTop:4 }}>
+                            <button onClick={()=>delNote(n.id)} style={{ padding:"8px 14px", background:"rgba(200,50,50,0.12)", border:"1px solid rgba(255,80,80,0.3)", borderRadius:8, fontSize:13, color:"rgba(255,100,100,0.8)", cursor:"pointer" }}>Delete</button>
+                            <button onClick={saveEditNote} style={{ flex:1, padding:"8px 0", background:CB_ORANGE, border:"none", borderRadius:8, fontSize:13, fontWeight:600, color:"#fff", cursor:"pointer" }}>Save</button>
+                          </div>
+                        </>
+                      ):(
+                        <>
+                          <div style={{ fontSize:13, color:CB_TEXT2, lineHeight:1.65 }}>{n.discussed}</div>
+                          {n.actions&&<div style={{ marginTop:10, paddingTop:10, borderTop:"1px solid "+CB_BORDER }}><div style={{ fontSize:10, color:CB_ORANGE_LIGHT, textTransform:"uppercase", letterSpacing:"0.06em", marginBottom:4, fontWeight:600 }}>Action items</div><div style={{ fontSize:13, color:CB_TEXT2, lineHeight:1.65 }}>{n.actions}</div></div>}
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab==="agenda"&&(
+        <div style={{ maxWidth:860, margin:"0 auto", padding:"20px 16px 0" }}>
+          <div style={{ display:"flex", gap:8, marginBottom:24 }}>
+            {agendaSlots.map((day,i)=>(
+              <button key={i} onClick={()=>setAgendaDay(i)} style={{ flex:1, padding:"12px 8px", borderRadius:10, border:"1px solid "+(agendaDay===i?"rgba(232,97,26,0.5)":CB_BORDER), background:agendaDay===i?"rgba(232,97,26,0.12)":CB_DARK2, cursor:"pointer", textAlign:"center" }}>
+                <div style={{ fontSize:11, fontWeight:700, color:agendaDay===i?CB_ORANGE_LIGHT:CB_TEXT2, textTransform:"uppercase", letterSpacing:"0.07em", marginBottom:3 }}>{day.label}</div>
+                <div style={{ fontSize:12, color:agendaDay===i?CB_TEXT:CB_TEXT3 }}>{day.date.split(",")[0]}</div>
+              </button>
+            ))}
+          </div>
+          <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:20 }}>
+            <div>
+              <div style={{ fontSize:18, fontWeight:700, color:CB_TEXT }}>{agendaSlots[agendaDay].date}</div>
+              <div style={{ fontSize:12, color:CB_TEXT2, marginTop:2 }}>ACT Expo 2026 - Las Vegas Convention Center</div>
+            </div>
+            <button onClick={()=>setShowAddMtg(true)} style={{ display:"flex", alignItems:"center", gap:6, background:"rgba(232,97,26,0.9)", border:"none", borderRadius:12, padding:"9px 16px", fontSize:13, fontWeight:600, color:"#fff", cursor:"pointer", flexShrink:0 }}><span style={{ fontSize:16, lineHeight:1 }}>+</span> Meeting</button>
+          </div>
+          <div style={{ position:"relative" }}>
+            <div style={{ position:"absolute", left:61, top:0, bottom:0, width:1, background:CB_BORDER2 }} />
+            {agendaSlots[agendaDay].slots.map((slot,i)=>{
+              const contact=slot.type==="meeting"?contacts.find(c=>c.company===slot.company):null;
+              const key=slotKey(agendaDay,slot);
+              const assignedIds=agendaAssign[key]||[];
+              return (
+                <AgendaRow key={i} slot={slot} contact={contact} isOpen={agendaNoteOpen===key} note={agendaNotes[key]||""} assignedIds={assignedIds}
+                  onCardClick={()=>{ if(slot.type==="meeting"&&contact){setNavSrc("agenda");setTab("contacts");setSelectedId(contact.id);}else if(slot.type!=="break") setAgendaNoteOpen(agendaNoteOpen===key?null:key); }}
+                  onNoteChange={v=>setAgendaNotes(p=>({...p,[key]:v}))}
+                  onNoteSave={()=>setAgendaNoteOpen(null)}
+                  onToggleAssign={uid=>setAgendaAssign(p=>{ const cur=p[key]||[]; return{...p,[key]:cur.includes(uid)?cur.filter(x=>x!==uid):[...cur,uid]}; })} />
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {showAddMtg&&(
+        <Modal title="Add meeting" onClose={()=>setShowAddMtg(false)}>
+          <div style={{ marginBottom:14 }}>
+            <label style={{ display:"block", fontSize:11, fontWeight:500, color:CB_TEXT2, marginBottom:6, textTransform:"uppercase", letterSpacing:"0.06em" }}>Day</label>
+            <div style={{ display:"flex", gap:8 }}>{agendaSlots.map((d,i)=>(<button key={i} onClick={()=>setAgendaDay(i)} style={{ flex:1, padding:"8px 0", borderRadius:8, border:"1px solid "+(agendaDay===i?CB_ORANGE:CB_BORDER2), background:agendaDay===i?"rgba(232,97,26,0.15)":CB_DARK3, color:agendaDay===i?CB_ORANGE_LIGHT:CB_TEXT2, fontSize:12, fontWeight:agendaDay===i?600:400, cursor:"pointer" }}>{d.label}</button>))}</div>
+          </div>
+          <div style={{ marginBottom:14 }}>
+            <label style={{ display:"block", fontSize:12, fontWeight:500, color:CB_TEXT2, marginBottom:6, textTransform:"uppercase", letterSpacing:"0.06em" }}>Time</label>
+            <input value={mtgForm.time} onChange={e=>{ let v=e.target.value.replace(/[^0-9:]/g,""); if(mtgForm.time.endsWith(":")&&v.length<mtgForm.time.length){v=v.slice(0,-1);}else if(v.length===2&&!v.includes(":")){v=v+":";} if(v.length>5)return; setMtgForm(p=>({...p,time:v})); }} placeholder="e.g. 10:30" maxLength={5} style={{ width:"100%", background:CB_DARK3, border:"1px solid "+CB_BORDER2, borderRadius:10, padding:"12px 14px", fontSize:16, color:CB_TEXT, boxSizing:"border-box", outline:"none", fontFamily:"inherit", WebkitAppearance:"none" }} />
+          </div>
+          <div style={{ marginBottom:14 }}>
+            <label style={{ display:"block", fontSize:11, fontWeight:500, color:CB_TEXT2, marginBottom:6, textTransform:"uppercase", letterSpacing:"0.06em" }}>Company</label>
+            <div style={{ display:"flex", gap:8, marginBottom:8 }}>
+              <button onClick={()=>setMtgForm(p=>({...p,isNew:false,company:""}))} style={{ flex:1, padding:"8px 0", borderRadius:8, border:"1px solid "+(!mtgForm.isNew?CB_ORANGE:CB_BORDER2), background:!mtgForm.isNew?"rgba(232,97,26,0.15)":CB_DARK3, color:!mtgForm.isNew?CB_ORANGE_LIGHT:CB_TEXT2, fontSize:13, fontWeight:!mtgForm.isNew?600:400, cursor:"pointer" }}>Existing</button>
+              <button onClick={()=>setMtgForm(p=>({...p,isNew:true,company:""}))} style={{ flex:1, padding:"8px 0", borderRadius:8, border:"1px solid "+(mtgForm.isNew?CB_ORANGE:CB_BORDER2), background:mtgForm.isNew?"rgba(232,97,26,0.15)":CB_DARK3, color:mtgForm.isNew?CB_ORANGE_LIGHT:CB_TEXT2, fontSize:13, fontWeight:mtgForm.isNew?600:400, cursor:"pointer" }}>New contact</button>
+            </div>
+            {!mtgForm.isNew
+              ?<div style={{ display:"flex", flexDirection:"column", gap:6, maxHeight:180, overflowY:"auto" }}>{contacts.sort((a,b)=>a.company.localeCompare(b.company)).map(c=>(<div key={c.id} onClick={()=>setMtgForm(p=>({...p,company:c.company,booth:c.booth||""}))} style={{ padding:"10px 14px", borderRadius:8, background:mtgForm.company===c.company?"rgba(232,97,26,0.15)":CB_DARK3, border:"1px solid "+(mtgForm.company===c.company?CB_ORANGE:CB_BORDER2), cursor:"pointer" }}><div style={{ fontSize:14, fontWeight:500, color:mtgForm.company===c.company?CB_ORANGE_LIGHT:CB_TEXT }}>{c.company}</div>{c.booth&&<div style={{ fontSize:12, color:CB_TEXT3 }}>Booth {c.booth}</div>}</div>))}</div>
+              :<>
+                <Field label="Company name *" value={mtgForm.company}     onChange={v=>setMtgForm(p=>({...p,company:v}))}     placeholder="Company name" />
+                <Field label="Industry"        value={mtgForm.newIndustry} onChange={v=>setMtgForm(p=>({...p,newIndustry:v}))} placeholder="e.g. Commercial EV OEM" />
+                <Field label="Booth #"         value={mtgForm.booth}       onChange={v=>setMtgForm(p=>({...p,booth:v}))}       placeholder="e.g. 3333" />
+                <Field label="Website"         value={mtgForm.newWebsite}  onChange={v=>setMtgForm(p=>({...p,newWebsite:v}))}  placeholder="company.com" />
+                <div style={{ marginBottom:14 }}>
+                  <label style={{ display:"block", fontSize:11, fontWeight:500, color:CB_TEXT2, marginBottom:6, textTransform:"uppercase", letterSpacing:"0.06em" }}>Type</label>
+                  <div style={{ display:"flex", gap:8 }}>{["customer","prospect"].map(t=>(<button key={t} onClick={()=>setMtgForm(p=>({...p,newType:t}))} style={{ flex:1, padding:"8px 0", borderRadius:8, border:"1px solid "+(mtgForm.newType===t?CB_ORANGE:CB_BORDER2), background:mtgForm.newType===t?"rgba(232,97,26,0.15)":CB_DARK3, color:mtgForm.newType===t?CB_ORANGE_LIGHT:CB_TEXT2, fontSize:13, fontWeight:mtgForm.newType===t?600:400, cursor:"pointer", textTransform:"capitalize" }}>{t}</button>))}</div>
+                </div>
+                <SegmentPicker value={mtgForm.newSegment} onChange={v=>setMtgForm(p=>({...p,newSegment:v}))} />
+              </>
+            }
+            {!mtgForm.isNew&&<Field label="Booth # (override)" value={mtgForm.booth} onChange={v=>setMtgForm(p=>({...p,booth:v}))} placeholder="e.g. 3333" />}
+          </div>
+          <Field label="Descriptor (optional)" value={mtgForm.descriptor} onChange={v=>setMtgForm(p=>({...p,descriptor:v}))} placeholder="e.g. Dinner meeting..." />
+          <div style={{ display:"flex", gap:8, marginTop:4 }}>
+            <button onClick={()=>setShowAddMtg(false)} style={{ flex:1, padding:"14px 0", background:"transparent", border:"1px solid "+CB_BORDER2, borderRadius:12, fontSize:16, color:CB_TEXT2, cursor:"pointer" }}>Cancel</button>
+            <button onClick={saveMtg} style={{ flex:1, padding:"14px 0", background:CB_ORANGE, border:"none", borderRadius:12, fontSize:16, fontWeight:600, color:"#fff", cursor:"pointer" }}>Add meeting</button>
+          </div>
+        </Modal>
+      )}
+
+      {showEdit&&editForm&&(
+        <Modal title={"Edit — "+editForm.company} onClose={()=>setShowEdit(false)}>
+          <Field label="Company"  value={editForm.company}  onChange={ef("company")} />
+          <Field label="Industry" value={editForm.industry} onChange={ef("industry")} />
+          <div style={{ marginBottom:12 }}>
+            <label style={{ display:"block", fontSize:11, fontWeight:500, color:CB_TEXT2, marginBottom:5, textTransform:"uppercase", letterSpacing:"0.06em" }}>Type</label>
+            <div style={{ display:"flex", gap:8 }}>{["customer","prospect"].map(t=>(<button key={t} onClick={()=>setEditForm(p=>({...p,type:t}))} style={{ flex:1, padding:"8px 0", borderRadius:8, border:"1px solid "+(editForm.type===t?CB_ORANGE:CB_BORDER2), background:editForm.type===t?"rgba(232,97,26,0.15)":CB_DARK3, color:editForm.type===t?CB_ORANGE_LIGHT:CB_TEXT2, fontSize:13, fontWeight:editForm.type===t?600:400, cursor:"pointer", textTransform:"capitalize" }}>{t}</button>))}</div>
+          </div>
+          <SegmentPicker value={editForm.segment||[]} onChange={v=>setEditForm(p=>({...p,segment:v}))} />
+          <Field label="Booth #"  value={editForm.booth}   onChange={ef("booth")}   placeholder="e.g. 3333" />
+          <Field label="Website"  value={editForm.website} onChange={ef("website")} />
+          <div style={{ display:"flex", gap:8, marginTop:4 }}>
+            <button onClick={()=>setShowEdit(false)} style={{ flex:1, padding:"14px 0", background:"transparent", border:"1px solid "+CB_BORDER2, borderRadius:12, fontSize:16, color:CB_TEXT2, cursor:"pointer" }}>Cancel</button>
+            <button onClick={saveEdit} style={{ flex:1, padding:"14px 0", background:CB_ORANGE, border:"none", borderRadius:12, fontSize:16, fontWeight:600, color:"#fff", cursor:"pointer" }}>Save</button>
+          </div>
+          <div style={{ marginTop:16 }}><DelConfirm onDelete={()=>{delContact(editForm.id);setShowEdit(false);}} /></div>
+        </Modal>
+      )}
+
+      {showAdd&&(
+        <Modal title="Add contact" onClose={()=>setShowAdd(false)}>
+          <Field label="Company *" value={form.company}  onChange={f("company")}  placeholder="Company name" />
+          <Field label="Industry"  value={form.industry} onChange={f("industry")} placeholder="e.g. Commercial EV OEM" />
+          <div style={{ marginBottom:12 }}>
+            <label style={{ display:"block", fontSize:11, fontWeight:500, color:CB_TEXT2, marginBottom:5, textTransform:"uppercase", letterSpacing:"0.06em" }}>Type</label>
+            <div style={{ display:"flex", gap:8 }}>{["customer","prospect"].map(t=>(<button key={t} onClick={()=>setForm(p=>({...p,type:t}))} style={{ flex:1, padding:"8px 0", borderRadius:8, border:"1px solid "+(form.type===t?CB_ORANGE:CB_BORDER2), background:form.type===t?"rgba(232,97,26,0.15)":CB_DARK3, color:form.type===t?CB_ORANGE_LIGHT:CB_TEXT2, fontSize:13, fontWeight:form.type===t?600:400, cursor:"pointer", textTransform:"capitalize" }}>{t}</button>))}</div>
+          </div>
+          <SegmentPicker value={form.segment||[]} onChange={v=>setForm(p=>({...p,segment:v}))} />
+          <Field label="Booth #"  value={form.booth}   onChange={f("booth")}   placeholder="e.g. 3333" />
+          <Field label="Website"  value={form.website} onChange={f("website")} />
+          <div style={{ display:"flex", gap:8, marginTop:4 }}>
+            <button onClick={()=>setShowAdd(false)} style={{ flex:1, padding:"14px 0", background:"transparent", border:"1px solid "+CB_BORDER2, borderRadius:12, fontSize:16, color:CB_TEXT2, cursor:"pointer" }}>Cancel</button>
+            <button onClick={addContact} style={{ flex:1, padding:"14px 0", background:CB_ORANGE, border:"none", borderRadius:12, fontSize:16, fontWeight:600, color:"#fff", cursor:"pointer" }}>Add contact</button>
+          </div>
+        </Modal>
+      )}
+
+      <div style={{ position:"fixed", bottom:24, left:0, right:0, zIndex:200, display:"flex", justifyContent:"center" }}>
+        <div style={{ display:"flex", alignItems:"center", gap:4, padding:"6px 8px", borderRadius:100, background:"rgba(28,28,28,0.4)", backdropFilter:"blur(24px) saturate(180%)", WebkitBackdropFilter:"blur(24px) saturate(180%)", border:"1px solid rgba(255,255,255,0.12)", boxShadow:"0 8px 32px rgba(0,0,0,0.5)" }}>
+          {[{id:"contacts",label:"Contacts"},{id:"agenda",label:"Agenda"}].map(t=>{ const active=tab===t.id; return <button key={t.id} onClick={()=>{setTab(t.id);if(t.id==="contacts"){setSelectedId(null);setNavSrc(null);}}} style={{ padding:"9px 20px", borderRadius:100, border:"none", cursor:"pointer", fontSize:13, fontWeight:600, background:active?"rgba(232,97,26,0.9)":"transparent", color:active?"#fff":"rgba(255,255,255,0.5)" }}>{t.label}</button>; })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(()=>{});
+}
+  </script>
+</body>
+</html>
